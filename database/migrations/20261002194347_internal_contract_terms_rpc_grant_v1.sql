@@ -1,0 +1,1 @@
+revoke execute on function albukhr_security.get_internal_contract_terms_v2(uuid,text) from public,anon; grant execute on function albukhr_security.get_internal_contract_terms_v2(uuid,text) to anon,authenticated;
