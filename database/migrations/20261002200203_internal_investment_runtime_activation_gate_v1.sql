@@ -1,343 +1,233 @@
 
 begin;
 
-create table if not exists public.internal_investment_payments (
+create table if not exists public.internal_investment_runtime (
   id uuid primary key default gen_random_uuid(),
-  payment_id text not null,
-  project_id uuid not null,
-  payer_user_id uuid not null,
-  payer_pi_uid text not null,
   network text not null default 'mainnet',
-  amount numeric not null,
-  recipient_wallet text not null,
-  duration_days integer not null,
-  pi_status text not null,
-  verification_status text not null default 'verified',
-  verification_reference text,
-  fee_policy_id uuid,
-  fee_rate numeric not null default 0,
-  fee_amount numeric not null default 0,
-  created_at timestamptz not null default now(),
-  verified_at timestamptz not null default now(),
+  engine_code text not null default 'CONTRIBUTOR_INTERNAL_V1',
+  engine_version text not null default 'v1',
+  status text not null default 'not_ready',
+  enabled_at timestamptz null,
   updated_at timestamptz not null default now(),
-  metadata jsonb not null default '{}'::jsonb,
-  constraint internal_investment_payments_payment_id_key unique(payment_id),
-  constraint internal_investment_payments_project_fk foreign key(project_id) references public.projects(id) on delete restrict,
-  constraint internal_investment_payments_user_fk foreign key(payer_user_id) references public.users(id) on delete restrict,
-  constraint internal_investment_payments_fee_policy_fk foreign key(fee_policy_id) references public.albukhr_fee_policies(id) on delete restrict,
-  constraint internal_investment_payments_amount_ck check(amount>0),
-  constraint internal_investment_payments_network_ck check(network='mainnet'),
-  constraint internal_investment_payments_duration_ck check(duration_days in (30,60,90,180,365,430)),
-  constraint internal_investment_payments_pi_status_ck check(lower(pi_status)='completed'),
-  constraint internal_investment_payments_verification_ck check(verification_status in ('verified','rejected')),
-  constraint internal_investment_payments_fee_rate_ck check(fee_rate>=0 and fee_rate<=1),
-  constraint internal_investment_payments_fee_amount_ck check(fee_amount>=0),
-  constraint internal_investment_payments_metadata_ck check(jsonb_typeof(metadata)='object')
+  constraint internal_investment_runtime_network_ck check (network='mainnet'),
+  constraint internal_investment_runtime_engine_ck check (engine_code='CONTRIBUTOR_INTERNAL_V1'),
+  constraint internal_investment_runtime_status_ck check (status in ('not_ready','ready','disabled')),
+  constraint internal_investment_runtime_unique unique (network,engine_code)
 );
 
-create index if not exists internal_investment_payments_project_idx
-  on public.internal_investment_payments(project_id,created_at desc);
+insert into public.internal_investment_runtime(network,engine_code,engine_version,status)
+values('mainnet','CONTRIBUTOR_INTERNAL_V1','v1','not_ready')
+on conflict (network,engine_code) do nothing;
 
-create index if not exists internal_investment_payments_payer_idx
-  on public.internal_investment_payments(payer_pi_uid,network,created_at desc);
+revoke all on table public.internal_investment_runtime from public, anon, authenticated, service_role;
+grant select on table public.internal_investment_runtime to postgres;
 
-revoke all on table public.internal_investment_payments from public,anon,authenticated,service_role;
-grant select on table public.internal_investment_payments to postgres;
-
-alter table public.stakes
-  alter column payment_record_id drop not null;
-
-alter table public.stakes
-  add column if not exists internal_investment_payment_id uuid;
-
-do $$
-begin
-  if not exists (
-    select 1 from pg_constraint
-    where conname='stakes_internal_investment_payment_id_fkey'
-  ) then
-    alter table public.stakes
-      add constraint stakes_internal_investment_payment_id_fkey
-      foreign key(internal_investment_payment_id)
-      references public.internal_investment_payments(id)
-      on delete restrict;
-  end if;
-end $$;
-
-create index if not exists stakes_internal_investment_payment_idx
-  on public.stakes(internal_investment_payment_id);
-
-create or replace function public.create_internal_stake_from_completed_payment(
+create or replace function albukhr_security.activate_internal_project(
   p_project_id uuid,
-  p_payment_id text,
-  p_payer_pi_uid text,
-  p_amount numeric,
-  p_recipient_wallet text,
-  p_pi_status text,
-  p_verification_reference text,
-  p_request_id uuid,
-  p_duration_days integer,
-  p_metadata jsonb default '{}'::jsonb
+  p_reason text default null
 )
 returns jsonb
 language plpgsql
 security definer
-set search_path = public,pg_catalog
+set search_path = albukhr_security, public, pg_catalog
 as $function$
 declare
-  v_now timestamptz:=now();
-  v_project public.projects%rowtype;
-  v_treasury public.internal_project_treasury%rowtype;
-  v_user public.users%rowtype;
-  v_term public.project_staking_term_versions%rowtype;
-  v_payment public.internal_investment_payments%rowtype;
-  v_stake public.stakes%rowtype;
-  v_fee public.albukhr_fee_policies%rowtype;
-  v_fee_amount numeric;
+  v_uid uuid:=auth.uid();
+  v_p public.projects%rowtype;
+  v_c albukhr_security.contributors%rowtype;
+  v_e albukhr_security.contributor_project_entitlements%rowtype;
+  v_cp albukhr_security.contributor_profiles%rowtype;
+  v_t public.internal_project_treasury%rowtype;
+  v_n integer;
+  v_engine record;
 begin
-  if p_project_id is null
-     or nullif(trim(coalesce(p_payment_id,'')),'') is null
-     or nullif(trim(coalesce(p_payer_pi_uid,'')),'') is null
-     or p_amount is null or p_amount<=0
-     or nullif(trim(coalesce(p_recipient_wallet,'')),'') is null
-     or lower(trim(coalesce(p_pi_status,'')))<>'completed'
-  then
-    raise exception using errcode='22023',message='Invalid Internal investment payment input.';
-  end if;
+  if v_uid is null then raise exception 'Authenticated session required.'; end if;
+  if coalesce(auth.jwt()->>'aal','') <> 'aal2' then raise exception 'AAL2 verification required.'; end if;
+  if not exists(
+    select 1 from albukhr_security.admin_users au
+    join albukhr_security.admin_role_assignments ar on ar.user_id=au.user_id
+    where au.user_id=v_uid and au.status='active' and ar.active=true
+      and ar.role in ('super_admin','approval_admin','finance_admin')
+  ) then raise exception 'Internal project activation authorization denied.'; end if;
 
-  if p_duration_days not in (30,60,90,180,365,430) then
-    raise exception using errcode='22023',message='Unsupported Internal investment duration.';
-  end if;
-
-  select * into v_project
+  select * into v_p
   from public.projects
   where id=p_project_id
-  for update;
-
-  if not found then
-    raise exception using errcode='P0002',message='Internal Project not found.';
-  end if;
-
-  if v_project.network<>'mainnet'
-     or v_project.project_type<>'internal'
-     or v_project.registration_source<>'contributor_internal'
-  then
-    raise exception using errcode='42501',message='Project is not an eligible Mainnet Contributor Internal Project.';
-  end if;
-
-  if v_project.status<>'active' then
-    raise exception using errcode='42501',message='Internal Project is not ACTIVE for investment.';
-  end if;
-
-  select * into v_treasury
-  from public.internal_project_treasury
-  where project_id=v_project.id
+    and project_type='internal'
     and network='mainnet'
+    and registration_source='contributor_internal'
   for update;
+  if not found then raise exception 'Contributor Internal Project was not found.'; end if;
+  if v_p.status<>'approved' then raise exception 'Only approved Internal Projects can be activated.'; end if;
 
-  if not found or v_treasury.status not in ('active','locked')
-     or nullif(trim(v_treasury.treasury_wallet),'') is null
-  then
-    raise exception using errcode='42501',message='Internal Project treasury is not configured.';
+  if nullif(trim(coalesce(v_p.description,'')),'') is null then
+    raise exception 'Project description is required.';
   end if;
+  if v_p.logo_url is null or v_p.logo_path is null
+     or coalesce(v_p.logo_width,0)<400 or coalesce(v_p.logo_height,0)<400
+     or lower(trim(coalesce(v_p.logo_format,''))) not in ('png','jpg','jpeg','image/png','image/jpeg')
+     or coalesce(v_p.logo_size_bytes,0)<=0 or v_p.logo_size_bytes>1048576
+  then raise exception 'A valid project logo is required.'; end if;
 
-  if v_treasury.treasury_wallet<>trim(p_recipient_wallet) then
-    raise exception using errcode='42501',message='Payment recipient does not match Internal Project treasury wallet.';
-  end if;
+  select * into v_c from albukhr_security.contributors
+  where albukhr_user_id=v_p.owner_albukhr_user_id limit 1;
+  if not found or v_c.status<>'active' then raise exception 'Active Contributor owner is required.'; end if;
 
-  select * into v_user
-  from public.users
-  where pi_uid=trim(p_payer_pi_uid)
-    and network='mainnet'
-  for update;
+  select * into v_e from albukhr_security.contributor_project_entitlements
+  where project_id=v_p.id and network='mainnet' limit 1;
+  if not found or v_e.status<>'claimed' then raise exception 'Claimed Contributor project entitlement is required.'; end if;
 
-  if not found then
-    raise exception using errcode='P0002',message='Authenticated Pi user is not registered on Mainnet.';
-  end if;
+  select * into v_cp from albukhr_security.contributor_profiles
+  where contributor_id=v_c.id and network='mainnet' limit 1;
+  if not found or v_cp.profile_status<>'completed' then raise exception 'Completed Contributor profile is required.'; end if;
 
-  select * into v_term
+  select * into v_t from public.internal_project_treasury
+  where project_id=v_p.id and network='mainnet';
+  if not found or v_t.status not in ('active','locked')
+     or nullif(trim(v_t.treasury_wallet),'') is null
+  then raise exception 'Internal Project treasury is not configured.'; end if;
+
+  select count(*) into v_n
   from public.project_staking_term_versions tv
-  where tv.project_id=v_project.id
-    and tv.project_code=v_project.project_code
+  where tv.project_id=v_p.id
+    and tv.project_code=v_p.project_code
     and tv.network='mainnet'
-    and tv.duration_days=p_duration_days
     and tv.term_status='published'
-    and tv.effective_from<=v_now
-    and (tv.effective_until is null or tv.effective_until>v_now)
-  order by tv.version_number desc
+    and tv.effective_from<=now()
+    and (tv.effective_until is null or tv.effective_until>now());
+  if v_n=0 then raise exception 'At least one published Internal investment term is required.'; end if;
+
+  select * into v_engine
+  from public.internal_investment_runtime
+  where network='mainnet' and engine_code='CONTRIBUTOR_INTERNAL_V1'
   limit 1;
-
-  if not found then
-    raise exception using errcode='42501',message='No published Internal investment term exists for this project and duration.';
+  if not found or v_engine.status<>'ready' then
+    raise exception 'Internal investment engine runtime is not ready for activation.';
   end if;
 
-  if p_amount<v_term.min_stake then
-    raise exception using errcode='22023',message='Investment amount is below the Internal Project minimum.';
-  end if;
+  update public.projects set status='active',updated_at=now()
+  where id=v_p.id and status='approved';
 
-  if v_term.max_stake is not null and p_amount>v_term.max_stake then
-    raise exception using errcode='22023',message='Investment amount exceeds the Internal Project maximum.';
-  end if;
-
-  if v_term.reward_model<>'fixed_rate' or v_term.reward_rate is null then
-    raise exception using errcode='22023',message='Published Internal investment term has no fixed reward rate.';
-  end if;
-
-  select * into v_fee
-  from public.albukhr_fee_policies fp
-  where fp.fee_code='ALBUKHR_GLOBAL_TRANSACTION_FEE'
-    and fp.network='mainnet'
-    and fp.scope='global'
-    and fp.transaction_type='all'
-    and fp.status='active'
-    and fp.effective_from<=v_now
-    and (fp.effective_until is null or fp.effective_until>v_now)
-  order by fp.version_number desc
-  limit 1;
-
-  if not found then
-    raise exception using errcode='42501',message='Active ALBUKHR global transaction fee policy was not found.';
-  end if;
-
-  v_fee_amount:=round(p_amount*v_fee.rate,3);
-
-  select * into v_payment
-  from public.internal_investment_payments
-  where payment_id=trim(p_payment_id)
-  for update;
-
-  if found then
-    if v_payment.project_id<>p_project_id
-       or v_payment.payer_pi_uid<>trim(p_payer_pi_uid)
-       or v_payment.amount<>p_amount
-       or v_payment.recipient_wallet<>trim(p_recipient_wallet)
-       or v_payment.duration_days<>p_duration_days
-       or v_payment.network<>'mainnet'
-    then
-      raise exception using errcode='23505',message='Payment identifier is already bound to different Internal investment data.';
-    end if;
-
-    if exists(select 1 from public.stakes s where s.internal_investment_payment_id=v_payment.id) then
-      select * into v_stake from public.stakes where internal_investment_payment_id=v_payment.id limit 1;
-      return jsonb_build_object(
-        'success',true,'idempotent',true,'contract','internal_v1','network','mainnet',
-        'payment',to_jsonb(v_payment),'stake',to_jsonb(v_stake)
-      );
-    end if;
-  else
-    insert into public.internal_investment_payments(
-      payment_id,project_id,payer_user_id,payer_pi_uid,network,amount,recipient_wallet,
-      duration_days,pi_status,verification_status,verification_reference,
-      fee_policy_id,fee_rate,fee_amount,created_at,verified_at,updated_at,metadata
-    )
-    values(
-      trim(p_payment_id),v_project.id,v_user.id,v_user.pi_uid,'mainnet',p_amount,
-      trim(p_recipient_wallet),p_duration_days,lower(trim(p_pi_status)),'verified',
-      nullif(trim(coalesce(p_verification_reference,'')),''),v_fee.id,v_fee.rate,v_fee_amount,
-      v_now,v_now,v_now,
-      coalesce(p_metadata,'{}'::jsonb) || jsonb_build_object(
-        'engine','CONTRIBUTOR_INTERNAL_V1',
-        'contract_version','internal_v1',
-        'project_code',v_project.project_code,
-        'term_version_id',v_term.id,
-        'term_version',v_term.version_number,
-        'global_fee_policy_id',v_fee.id,
-        'global_fee_rate',v_fee.rate,
-        'global_fee_amount',v_fee_amount
-      )
-    )
-    returning * into v_payment;
-  end if;
-
-  if not exists(
-    select 1 from public.albukhr_transaction_fee_ledger fl
-    where fl.fee_policy_id=v_fee.id
-      and fl.source_table='internal_investment_payments'
-      and fl.source_ref=v_payment.id::text
-  ) then
-    insert into public.albukhr_transaction_fee_ledger(
-      fee_policy_id,source_table,source_ref,transaction_type,network,payer_user_id,pi_uid,
-      gross_amount,fee_rate,fee_amount,currency,status,created_at,metadata
-    )
-    values(
-      v_fee.id,'internal_investment_payments',v_payment.id::text,'investment','mainnet',
-      v_user.id,v_user.pi_uid,p_amount,v_fee.rate,v_fee_amount,'PI','accrued',v_now,
-      jsonb_build_object(
-        'engine','CONTRIBUTOR_INTERNAL_V1',
-        'contract_version','internal_v1',
-        'project_id',v_project.id,
-        'project_code',v_project.project_code,
-        'term_version_id',v_term.id,
-        'request_id',p_request_id,
-        'verification_reference',p_verification_reference
-      )
-    );
-  end if;
-
-  if exists(select 1 from public.stakes s where s.internal_investment_payment_id=v_payment.id) then
-    select * into v_stake from public.stakes where internal_investment_payment_id=v_payment.id limit 1;
-    return jsonb_build_object(
-      'success',true,'idempotent',true,'contract','internal_v1','network','mainnet',
-      'payment',to_jsonb(v_payment),'stake',to_jsonb(v_stake)
-    );
-  end if;
-
-  insert into public.stakes(
-    project_id,project_code,user_id,pi_uid,network,amount,duration_days,reward_rate,
-    reward_amount,status,payment_record_id,payment_id,start_at,unlock_at,term_version_id,
-    contract_snapshot,internal_investment_payment_id
+  insert into albukhr_security.admin_audit_log(
+    actor_user_id,action,target_user_id,target_table,target_id,success,details,created_at
   )
   values(
-    v_project.id,v_project.project_code,v_user.id,v_user.pi_uid,'mainnet',p_amount,
-    p_duration_days,v_term.reward_rate,round(p_amount*v_term.reward_rate,7),'active',
-    null,v_payment.payment_id,coalesce(v_payment.verified_at,v_now),
-    coalesce(v_payment.verified_at,v_now)+make_interval(days=>p_duration_days),
-    v_term.id,
+    v_uid,'contributor_internal_project_activated',v_p.owner_albukhr_user_id,
+    'public.projects',v_p.id::text,true,
     jsonb_build_object(
-      'contract_version','internal_v1',
-      'engine','CONTRIBUTOR_INTERNAL_V1',
-      'project_id',v_project.id,
-      'project_code',v_project.project_code,
-      'project_type','internal',
-      'network','mainnet',
-      'term_version_id',v_term.id,
-      'term_key',v_term.term_key,
-      'term_version',v_term.version_number,
-      'duration_days',v_term.duration_days,
-      'min_stake',v_term.min_stake,
-      'max_stake',v_term.max_stake,
-      'reward_model',v_term.reward_model,
-      'reward_rate',v_term.reward_rate,
-      'reward_definition',v_term.reward_definition,
-      'early_withdrawal_policy',v_term.early_withdrawal_policy,
-      'capital_withdrawal_policy',v_term.capital_withdrawal_policy,
-      'reward_withdrawal_policy',v_term.reward_withdrawal_policy,
-      'disclosure_version',v_term.disclosure_version,
-      'consent_version',v_term.consent_version,
-      'effective_from',v_term.effective_from,
-      'effective_until',v_term.effective_until,
-      'global_fee_policy_id',v_fee.id,
-      'global_fee_rate',v_fee.rate,
-      'global_fee_amount',v_fee_amount,
-      'entered_at',coalesce(v_payment.verified_at,v_now)
-    ),
-    v_payment.id
-  )
-  returning * into v_stake;
+      'project_code',v_p.project_code,'network','mainnet','previous_status','approved',
+      'new_status','active','published_term_count',v_n,
+      'investment_engine',v_engine.engine_code,'investment_engine_version',v_engine.engine_version,
+      'reason',left(trim(coalesce(p_reason,'')),1000)
+    ),now()
+  );
 
   return jsonb_build_object(
-    'success',true,'idempotent',false,'contract','internal_v1','network','mainnet',
-    'fee_policy_id',v_fee.id,'fee_rate',v_fee.rate,'fee_amount',v_fee_amount,
-    'payment',to_jsonb(v_payment),'stake',to_jsonb(v_stake)
+    'success',true,'authorized',true,'network','mainnet','project_id',v_p.id,
+    'project_code',v_p.project_code,'status','active',
+    'investment_engine',v_engine.engine_code,'investment_engine_version',v_engine.engine_version,
+    'message','Contributor Internal Project is now ACTIVE.'
   );
 end;
 $function$;
 
-revoke execute on function public.create_internal_stake_from_completed_payment(
-  uuid,text,text,numeric,text,text,text,uuid,integer,jsonb
-) from public,anon,authenticated;
-grant execute on function public.create_internal_stake_from_completed_payment(
-  uuid,text,text,numeric,text,text,text,uuid,integer,jsonb
-) to service_role,postgres;
+create or replace function albukhr_security.get_internal_project_lifecycle_workspace()
+returns jsonb
+language sql
+stable
+security definer
+set search_path = albukhr_security, public, pg_catalog
+as $function$
+select case
+when auth.uid() is null then jsonb_build_object('success',false,'authorized',false,'message','Authenticated session required.')
+when coalesce(auth.jwt()->>'aal','') <> 'aal2' then jsonb_build_object('success',false,'authorized',false,'message','AAL2 verification required.')
+when not exists(
+  select 1 from albukhr_security.admin_users au
+  join albukhr_security.admin_role_assignments ar on ar.user_id=au.user_id
+  where au.user_id=auth.uid() and au.status='active' and ar.active=true
+    and ar.role in ('super_admin','approval_admin','finance_admin')
+) then jsonb_build_object('success',false,'authorized',false,'message','Internal project lifecycle authorization denied.')
+else jsonb_build_object(
+  'success',true,'authorized',true,'network','mainnet','project_type','internal',
+  'contract_version','v2',
+  'investment_engine',coalesce((
+    select jsonb_build_object(
+      'engine_code',r.engine_code,'engine_version',r.engine_version,'status',r.status,'enabled_at',r.enabled_at
+    ) from public.internal_investment_runtime r
+    where r.network='mainnet' and r.engine_code='CONTRIBUTOR_INTERNAL_V1'
+    limit 1
+  ),jsonb_build_object('engine_code','CONTRIBUTOR_INTERNAL_V1','engine_version','v1','status','not_ready')),
+  'records',coalesce((
+    select jsonb_agg(to_jsonb(x) order by x.created_at)
+    from (
+      select
+        p.id project_id,p.project_code,p.slug,p.name,p.description,p.status,p.network,p.registration_source,
+        p.owner_albukhr_user_id,p.internal_number,p.logo_url,p.logo_path,p.logo_width,p.logo_height,
+        p.logo_format,p.logo_size_bytes,p.created_at,p.updated_at,
+        c.id contributor_id,c.status contributor_status,cp.profile_status,e.status entitlement_status,
+        t.id treasury_id,t.treasury_wallet,t.required_liquidity,t.verified_liquidity,t.status treasury_status,
+        coalesce(tc.approved_term_count,0) approved_term_count,
+        coalesce(tc.published_term_count,0) published_term_count,
+        coalesce(tc.terms,'[]'::jsonb) terms,
+        (c.status='active' and cp.profile_status='completed' and e.status='claimed') contributor_ready,
+        (nullif(trim(coalesce(p.description,'')),'') is not null) project_info_ready,
+        (p.logo_url is not null and p.logo_path is not null
+          and coalesce(p.logo_width,0)>=400 and coalesce(p.logo_height,0)>=400
+          and lower(trim(coalesce(p.logo_format,''))) in ('png','jpg','jpeg','image/png','image/jpeg')
+          and coalesce(p.logo_size_bytes,0)>0 and p.logo_size_bytes<=1048576) logo_ready,
+        (t.id is not null and t.network='mainnet' and t.status in ('active','locked')
+          and nullif(trim(coalesce(t.treasury_wallet,'')),'') is not null and t.required_liquidity>=0) treasury_ready,
+        (coalesce(tc.published_term_count,0)>0) staking_terms_ready,
+        (coalesce(tc.published_term_count,0)>0) investment_contract_ready,
+        (exists(select 1 from public.internal_investment_runtime r where r.network='mainnet'
+          and r.engine_code='CONTRIBUTOR_INTERNAL_V1' and r.status='ready')) investment_engine_ready,
+        (p.status='approved'
+          and c.status='active' and cp.profile_status='completed' and e.status='claimed'
+          and nullif(trim(coalesce(p.description,'')),'') is not null
+          and p.logo_url is not null and p.logo_path is not null
+          and coalesce(p.logo_width,0)>=400 and coalesce(p.logo_height,0)>=400
+          and lower(trim(coalesce(p.logo_format,''))) in ('png','jpg','jpeg','image/png','image/jpeg')
+          and coalesce(p.logo_size_bytes,0)>0 and p.logo_size_bytes<=1048576
+          and t.id is not null and t.network='mainnet' and t.status in ('active','locked')
+          and nullif(trim(coalesce(t.treasury_wallet,'')),'') is not null and t.required_liquidity>=0
+          and coalesce(tc.published_term_count,0)>0
+          and exists(select 1 from public.internal_investment_runtime r where r.network='mainnet'
+            and r.engine_code='CONTRIBUTOR_INTERNAL_V1' and r.status='ready')) activation_ready
+      from public.projects p
+      left join albukhr_security.contributors c on c.albukhr_user_id=p.owner_albukhr_user_id
+      left join albukhr_security.contributor_profiles cp on cp.contributor_id=c.id and cp.network='mainnet'
+      left join albukhr_security.contributor_project_entitlements e on e.project_id=p.id and e.network='mainnet'
+      left join public.internal_project_treasury t on t.project_id=p.id and t.network='mainnet'
+      left join lateral(
+        select
+          count(*) filter(where tv.term_status='approved') approved_term_count,
+          count(*) filter(where tv.term_status='published' and tv.effective_from<=now()
+            and (tv.effective_until is null or tv.effective_until>now())) published_term_count,
+          coalesce(jsonb_agg(jsonb_build_object(
+            'term_version_id',tv.id,'term_key',tv.term_key,'version_number',tv.version_number,
+            'term_status',tv.term_status,'duration_days',tv.duration_days,'min_stake',tv.min_stake,
+            'max_stake',tv.max_stake,'reward_model',tv.reward_model,'reward_rate',tv.reward_rate,
+            'reward_definition',tv.reward_definition,'early_withdrawal_policy',tv.early_withdrawal_policy,
+            'capital_withdrawal_policy',tv.capital_withdrawal_policy,'reward_withdrawal_policy',tv.reward_withdrawal_policy,
+            'disclosure_version',tv.disclosure_version,'consent_version',tv.consent_version,
+            'effective_from',tv.effective_from,'effective_until',tv.effective_until,
+            'funding_start_at',tv.funding_start_at,'funding_end_at',tv.funding_end_at
+          ) order by tv.duration_days,tv.version_number) ,'[]'::jsonb) terms
+        from public.project_staking_term_versions tv
+        where tv.project_id=p.id and tv.project_code=p.project_code and tv.network='mainnet'
+      ) tc on true
+      where p.network='mainnet' and p.project_type='internal'
+        and p.registration_source='contributor_internal'
+    ) x
+  ),'[]'::jsonb)
+)
+end;
+$function$;
+
+revoke execute on function albukhr_security.activate_internal_project(uuid,text) from public, anon, service_role;
+grant execute on function albukhr_security.activate_internal_project(uuid,text) to authenticated, postgres;
+
+revoke execute on function albukhr_security.get_internal_project_lifecycle_workspace() from public, anon, service_role;
+grant execute on function albukhr_security.get_internal_project_lifecycle_workspace() to authenticated, postgres;
 
 commit;
