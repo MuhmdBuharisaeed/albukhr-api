@@ -1,417 +1,71 @@
+
 BEGIN;
 
-CREATE OR REPLACE FUNCTION albukhr_security.get_financial_custody_project_directory()
-RETURNS jsonb
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path = ''
-AS $function$
-DECLARE
-  v_actor uuid := auth.uid();
-  v_is_super_admin boolean := false;
-  v_projects jsonb := '[]'::jsonb;
-BEGIN
-  IF v_actor IS NULL
-     OR coalesce(auth.jwt()->>'aal','aal1') <> 'aal2'
-     OR NOT EXISTS (
-       SELECT 1
-       FROM albukhr_security.admin_users au
-       WHERE au.user_id = v_actor
-         AND au.status::text = 'active'
-         AND au.mfa_required = true
-     )
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'authorized',false,'network','mainnet',
-      'message','Active Mainnet Admin with mandatory AAL2 assurance is required.'
-    );
-  END IF;
+ALTER TABLE albukhr_security.financial_control_role_change_requests
+  ADD COLUMN authorization_mode text NOT NULL DEFAULT 'dual_super_admin',
+  ADD CONSTRAINT financial_control_requests_authorization_mode_ck
+    CHECK (authorization_mode IN ('single_super_admin','dual_super_admin'));
 
-  SELECT EXISTS (
-    SELECT 1
-    FROM albukhr_security.admin_role_assignments ara
-    WHERE ara.user_id = v_actor
-      AND ara.role = 'super_admin'::albukhr_security.admin_role
-      AND ara.active = true
-      AND ara.revoked_at IS NULL
-  ) INTO v_is_super_admin;
+ALTER TABLE albukhr_security.financial_control_role_grants
+  ADD COLUMN authorization_mode text NOT NULL DEFAULT 'dual_super_admin',
+  ADD CONSTRAINT financial_control_grants_authorization_mode_ck
+    CHECK (authorization_mode IN ('single_super_admin','dual_super_admin'));
 
-  SELECT coalesce(pg_catalog.jsonb_agg(
-    pg_catalog.jsonb_build_object(
-      'project_id',p.id,
-      'project_name',p.name,
-      'project_code',p.project_code,
-      'project_type',p.project_type,
-      'status',p.status,
-      'network','mainnet',
-      'roles',pg_catalog.jsonb_build_object(
-        'finance_treasury',albukhr_security.has_financial_control_role('finance_treasury',v_actor,p.id),
-        'risk_compliance',albukhr_security.has_financial_control_role('risk_compliance',v_actor,p.id),
-        'governance',albukhr_security.has_financial_control_role('governance',v_actor,p.id),
-        'custody_signer',albukhr_security.has_financial_control_role('custody_signer',v_actor,p.id)
+ALTER TABLE albukhr_security.financial_control_role_revocations
+  ADD COLUMN authorization_mode text NOT NULL DEFAULT 'dual_super_admin',
+  ADD CONSTRAINT financial_control_revocations_authorization_mode_ck
+    CHECK (authorization_mode IN ('single_super_admin','dual_super_admin'));
+
+ALTER TABLE albukhr_security.financial_control_role_change_requests
+  DROP CONSTRAINT financial_control_requests_approval_ck,
+  ADD CONSTRAINT financial_control_requests_approval_ck CHECK (
+    status <> 'approved'
+    OR (
+      approved_by IS NOT NULL
+      AND approved_at IS NOT NULL
+      AND approved_by <> target_user_id
+      AND (
+        (authorization_mode = 'single_super_admin' AND approved_by = requested_by)
+        OR
+        (authorization_mode = 'dual_super_admin' AND approved_by <> requested_by)
       )
-    ) ORDER BY p.project_type,p.name,p.id
-  ),'[]'::jsonb)
-  INTO v_projects
-  FROM public.projects p
-  WHERE lower(pg_catalog.btrim(p.network)) = 'mainnet'
-    AND lower(pg_catalog.btrim(p.status)) IN ('approved','active')
+    )
+  ),
+  ADD CONSTRAINT financial_control_requests_pending_mode_ck
+    CHECK (status <> 'pending_second_approval' OR authorization_mode = 'dual_super_admin');
+
+ALTER TABLE albukhr_security.financial_control_role_grants
+  DROP CONSTRAINT financial_control_grants_separation_ck,
+  ADD CONSTRAINT financial_control_grants_separation_ck CHECK (
+    target_user_id <> requested_by
+    AND target_user_id <> approved_by
     AND (
-      v_is_super_admin
-      OR albukhr_security.has_financial_control_role('finance_treasury',v_actor,p.id)
-      OR albukhr_security.has_financial_control_role('risk_compliance',v_actor,p.id)
-      OR albukhr_security.has_financial_control_role('governance',v_actor,p.id)
-      OR albukhr_security.has_financial_control_role('custody_signer',v_actor,p.id)
-    );
-
-  RETURN pg_catalog.jsonb_build_object(
-    'success',true,
-    'authorized',true,
-    'network','mainnet',
-    'viewer_user_id',v_actor,
-    'is_super_admin',v_is_super_admin,
-    'projects',v_projects
-  );
-END;
-$function$;
-
-CREATE OR REPLACE FUNCTION albukhr_security.get_financial_custody_project_workspace(
-  p_project_id uuid
-)
-RETURNS jsonb
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path = ''
-AS $function$
-DECLARE
-  v_actor uuid := auth.uid();
-  v_is_super_admin boolean := false;
-  v_project public.projects%rowtype;
-  v_roles jsonb;
-  v_accounts jsonb := '[]'::jsonb;
-  v_review_events jsonb := '[]'::jsonb;
-  v_external_context jsonb := NULL;
-  v_application_id uuid;
-  v_application_code text;
-  v_profile albukhr_security.external_project_custody_profiles%rowtype;
-  v_linked_accounts jsonb := '[]'::jsonb;
-  v_readiness jsonb := '{}'::jsonb;
-BEGIN
-  IF v_actor IS NULL
-     OR coalesce(auth.jwt()->>'aal','aal1') <> 'aal2'
-     OR NOT EXISTS (
-       SELECT 1
-       FROM albukhr_security.admin_users au
-       WHERE au.user_id = v_actor
-         AND au.status::text = 'active'
-         AND au.mfa_required = true
-     )
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'authorized',false,'network','mainnet',
-      'message','Active Mainnet Admin with mandatory AAL2 assurance is required.'
-    );
-  END IF;
-
-  IF p_project_id IS NULL THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'authorized',false,'message','A Mainnet project ID is required.'
-    );
-  END IF;
-
-  SELECT EXISTS (
-    SELECT 1
-    FROM albukhr_security.admin_role_assignments ara
-    WHERE ara.user_id = v_actor
-      AND ara.role = 'super_admin'::albukhr_security.admin_role
-      AND ara.active = true
-      AND ara.revoked_at IS NULL
-  ) INTO v_is_super_admin;
-
-  SELECT * INTO v_project
-  FROM public.projects p
-  WHERE p.id = p_project_id
-    AND lower(pg_catalog.btrim(p.network)) = 'mainnet'
-    AND lower(pg_catalog.btrim(p.status)) IN ('approved','active');
-
-  IF NOT FOUND THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'authorized',false,'network','mainnet',
-      'message','Only approved or active Mainnet projects are available in Global Custody.'
-    );
-  END IF;
-
-  v_roles := pg_catalog.jsonb_build_object(
-    'finance_treasury',albukhr_security.has_financial_control_role('finance_treasury',v_actor,p_project_id),
-    'risk_compliance',albukhr_security.has_financial_control_role('risk_compliance',v_actor,p_project_id),
-    'governance',albukhr_security.has_financial_control_role('governance',v_actor,p_project_id),
-    'custody_signer',albukhr_security.has_financial_control_role('custody_signer',v_actor,p_project_id)
+      (authorization_mode = 'single_super_admin' AND requested_by = approved_by)
+      OR
+      (authorization_mode = 'dual_super_admin' AND requested_by <> approved_by)
+    )
   );
 
-  IF NOT v_is_super_admin
-     AND coalesce((v_roles->>'finance_treasury')::boolean,false) = false
-     AND coalesce((v_roles->>'risk_compliance')::boolean,false) = false
-     AND coalesce((v_roles->>'governance')::boolean,false) = false
-     AND coalesce((v_roles->>'custody_signer')::boolean,false) = false
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'authorized',false,'network','mainnet',
-      'message','A project-scoped financial-control role or Super Admin read authority is required.'
-    );
-  END IF;
-
-  SELECT coalesce(pg_catalog.jsonb_agg(
-    pg_catalog.jsonb_build_object(
-      'account_id',a.id,
-      'project_id',a.project_id,
-      'network',a.network,
-      'asset_code',a.asset_code,
-      'fund_class',a.fund_class,
-      'account_type',a.account_type,
-      'custody_model',a.custody_model,
-      'custody_provider',a.custody_provider,
-      'account_reference',a.account_reference,
-      'public_account_address',a.public_account_address,
-      'version_number',a.version_number,
-      'supersedes_account_id',a.supersedes_account_id,
-      'submitted_by_ref',a.submitted_by_ref,
-      'submitted_at',a.submitted_at,
-      'verified',albukhr_security.financial_custody_account_is_verified(a.id,a.project_id),
-      'evidence',(
-        SELECT coalesce(pg_catalog.jsonb_agg(
-          pg_catalog.jsonb_build_object(
-            'evidence_id',e.id,
-            'evidence_category',e.evidence_category,
-            'source_kind',e.source_kind,
-            'source_authority',e.source_authority,
-            'evidence_reference',e.evidence_reference,
-            'source_record_reference',e.source_record_reference,
-            'content_sha256',e.content_sha256,
-            'issued_at',e.issued_at,
-            'source_observed_at',e.source_observed_at,
-            'captured_at',e.captured_at,
-            'expires_at',e.expires_at,
-            'submitted_by_ref',e.submitted_by_ref,
-            'latest_review',(
-              SELECT pg_catalog.jsonb_build_object(
-                'event_type',r.event_type,
-                'reviewer_role_code',r.reviewer_role_code,
-                'reviewer_admin_user_id',r.reviewer_admin_user_id,
-                'reason',r.reason,
-                'authority_reference',r.authority_reference,
-                'created_at',r.created_at
-              )
-              FROM albukhr_security.financial_custody_review_events r
-              WHERE r.evidence_id = e.id
-                AND r.event_payload->>'review_scope' = 'evidence'
-              ORDER BY r.created_at DESC,r.id DESC
-              LIMIT 1
-            )
-          ) ORDER BY e.evidence_category,e.source_observed_at DESC,e.captured_at DESC
-        ),'[]'::jsonb)
-        FROM albukhr_security.financial_custody_evidence e
-        WHERE e.account_id = a.id
-          AND e.project_id = p_project_id
-          AND e.network = 'mainnet'
-          AND e.asset_code = 'PI'
-      ),
-      'latest_snapshot',(
-        SELECT pg_catalog.jsonb_build_object(
-          'snapshot_id',s.id,
-          'evidence_id',s.evidence_id,
-          'total_balance',s.total_balance,
-          'available_balance',s.available_balance,
-          'frozen_balance',s.frozen_balance,
-          'pledged_balance',s.pledged_balance,
-          'encumbered_balance',s.encumbered_balance,
-          'unclassified_balance',s.unclassified_balance,
-          'source_observed_at',s.source_observed_at,
-          'captured_at',s.captured_at,
-          'source_snapshot_reference',s.source_snapshot_reference,
-          'snapshot_digest',s.snapshot_digest,
-          'digest_valid',(s.snapshot_digest = albukhr_security.financial_custody_snapshot_sha256(s)),
-          'latest_review',(
-            SELECT pg_catalog.jsonb_build_object(
-              'event_type',r.event_type,
-              'reviewer_role_code',r.reviewer_role_code,
-              'reviewer_admin_user_id',r.reviewer_admin_user_id,
-              'reason',r.reason,
-              'authority_reference',r.authority_reference,
-              'created_at',r.created_at
-            )
-            FROM albukhr_security.financial_custody_review_events r
-            WHERE r.snapshot_id = s.id
-              AND r.event_payload->>'review_scope' = 'snapshot'
-            ORDER BY r.created_at DESC,r.id DESC
-            LIMIT 1
-          )
-        )
-        FROM albukhr_security.financial_custody_balance_snapshots s
-        WHERE s.account_id = a.id
-          AND s.project_id = p_project_id
-          AND s.network = 'mainnet'
-          AND s.asset_code = 'PI'
-        ORDER BY s.source_observed_at DESC,s.captured_at DESC,s.id DESC
-        LIMIT 1
-      )
-    ) ORDER BY a.fund_class,a.account_reference,a.version_number DESC
-  ),'[]'::jsonb)
-  INTO v_accounts
-  FROM albukhr_security.financial_custody_accounts a
-  WHERE a.project_id = p_project_id
-    AND a.network = 'mainnet'
-    AND a.asset_code = 'PI'
-    AND a.version_number = (
-      SELECT max(a2.version_number)
-      FROM albukhr_security.financial_custody_accounts a2
-      WHERE a2.project_id = a.project_id
-        AND a2.network = a.network
-        AND a2.asset_code = a.asset_code
-        AND a2.fund_class = a.fund_class
-        AND a2.account_reference = a.account_reference
-    );
-
-  SELECT coalesce(pg_catalog.jsonb_agg(
-    pg_catalog.jsonb_build_object(
-      'event_id',r.id,
-      'account_id',r.account_id,
-      'evidence_id',r.evidence_id,
-      'snapshot_id',r.snapshot_id,
-      'event_type',r.event_type,
-      'reviewer_role_code',r.reviewer_role_code,
-      'reviewer_admin_user_id',r.reviewer_admin_user_id,
-      'reason',r.reason,
-      'authority_reference',r.authority_reference,
-      'event_payload',r.event_payload,
-      'created_at',r.created_at
-    ) ORDER BY r.created_at DESC,r.id DESC
-  ),'[]'::jsonb)
-  INTO v_review_events
-  FROM (
-    SELECT r.*
-    FROM albukhr_security.financial_custody_review_events r
-    WHERE r.project_id = p_project_id
-      AND r.network = 'mainnet'
-      AND r.asset_code = 'PI'
-    ORDER BY r.created_at DESC,r.id DESC
-    LIMIT 200
-  ) r;
-
-  SELECT a.id,a.application_code
-    INTO v_application_id,v_application_code
-  FROM public.external_project_applications a
-  WHERE a.converted_project_id = p_project_id
-    AND a.network = 'mainnet'
-  ORDER BY a.updated_at DESC,a.created_at DESC
-  LIMIT 1;
-
-  IF v_application_id IS NOT NULL THEN
-    SELECT * INTO v_profile
-    FROM albukhr_security.external_project_custody_profiles p
-    WHERE p.application_id = v_application_id
-      AND p.project_id = p_project_id
-      AND p.network = 'mainnet'
-    ORDER BY p.version_number DESC
-    LIMIT 1;
-
-    IF v_profile.id IS NOT NULL THEN
-      v_readiness := albukhr_security.external_project_global_custody_readiness(v_profile.id);
-
-      SELECT coalesce(pg_catalog.jsonb_agg(
-        pg_catalog.jsonb_build_object(
-          'link_id',l.id,
-          'account_id',l.account_id,
-          'fund_class',l.fund_class,
-          'purpose_code',l.purpose_code,
-          'is_required',l.is_required,
-          'account_reference',l.account_reference,
-          'linked_by',l.linked_by,
-          'linked_at',l.linked_at,
-          'reason',l.reason,
-          'verified',albukhr_security.financial_custody_account_is_verified(a.id,a.project_id)
-        ) ORDER BY l.purpose_code,l.linked_at
-      ),'[]'::jsonb)
-      INTO v_linked_accounts
-      FROM albukhr_security.external_project_custody_account_links l
-      JOIN albukhr_security.financial_custody_accounts a
-        ON a.id = l.account_id
-       AND a.project_id = l.project_id
-       AND a.network = l.network
-       AND a.asset_code = l.asset_code
-       AND a.fund_class = l.fund_class
-       AND a.account_reference = l.account_reference
-      WHERE l.profile_id = v_profile.id;
-
-      v_external_context := pg_catalog.jsonb_build_object(
-        'application_id',v_application_id,
-        'application_code',v_application_code,
-        'project_id',p_project_id,
-        'profile',pg_catalog.jsonb_build_object(
-          'profile_id',v_profile.id,
-          'version_number',v_profile.version_number,
-          'status',v_profile.status,
-          'custody_requirement',v_profile.custody_requirement,
-          'custody_model',v_profile.custody_model,
-          'readiness_status',v_profile.readiness_status
-        ),
-        'linked_accounts',v_linked_accounts,
-        'readiness',v_readiness
-      );
-    ELSE
-      v_external_context := pg_catalog.jsonb_build_object(
-        'application_id',v_application_id,
-        'application_code',v_application_code,
-        'project_id',p_project_id,
-        'profile',NULL,
-        'linked_accounts','[]'::jsonb,
-        'readiness',pg_catalog.jsonb_build_object(
-          'ready',false,
-          'status','profile_not_found',
-          'blockers',pg_catalog.jsonb_build_array('external_custody_profile_not_found')
-        )
-      );
-    END IF;
-  END IF;
-
-  RETURN pg_catalog.jsonb_build_object(
-    'success',true,
-    'authorized',true,
-    'network','mainnet',
-    'viewer_user_id',v_actor,
-    'is_super_admin',v_is_super_admin,
-    'project',pg_catalog.jsonb_build_object(
-      'id',v_project.id,
-      'name',v_project.name,
-      'project_code',v_project.project_code,
-      'project_type',v_project.project_type,
-      'status',v_project.status,
-      'network','mainnet'
-    ),
-    'roles',v_roles,
-    'capabilities',pg_catalog.jsonb_build_object(
-      'can_submit_accounts',coalesce((v_roles->>'finance_treasury')::boolean,false),
-      'can_submit_evidence',coalesce((v_roles->>'finance_treasury')::boolean,false),
-      'can_record_snapshots',coalesce((v_roles->>'finance_treasury')::boolean,false),
-      'can_review',coalesce((v_roles->>'risk_compliance')::boolean,false),
-      'can_verify_accounts',coalesce((v_roles->>'governance')::boolean,false),
-      'can_link_external_custody',coalesce((v_roles->>'finance_treasury')::boolean,false)
-    ),
-    'accounts',v_accounts,
-    'review_events',v_review_events,
-    'external_custody',v_external_context
+ALTER TABLE albukhr_security.financial_control_role_revocations
+  DROP CONSTRAINT financial_control_revocations_separation_ck,
+  ADD CONSTRAINT financial_control_revocations_separation_ck CHECK (
+    target_user_id <> requested_by
+    AND target_user_id <> approved_by
+    AND (
+      (authorization_mode = 'single_super_admin' AND requested_by = approved_by)
+      OR
+      (authorization_mode = 'dual_super_admin' AND requested_by <> approved_by)
+    )
   );
-END;
-$function$;
 
-CREATE OR REPLACE FUNCTION albukhr_security.link_external_project_custody_account_by_finance(
-  p_profile_id uuid,
-  p_account_id uuid,
-  p_purpose_code text,
-  p_is_required boolean DEFAULT true,
-  p_reason text DEFAULT NULL,
-  p_metadata jsonb DEFAULT '{}'::jsonb
+CREATE OR REPLACE FUNCTION albukhr_security.request_financial_control_role_change(
+  p_request_type text,
+  p_target_user_id uuid,
+  p_role_code text,
+  p_scope_type text,
+  p_project_id uuid,
+  p_target_grant_id uuid,
+  p_reason text
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -419,221 +73,513 @@ SECURITY DEFINER
 SET search_path = ''
 AS $function$
 DECLARE
-  v_actor uuid := auth.uid();
-  v_profile albukhr_security.external_project_custody_profiles%rowtype;
-  v_account albukhr_security.financial_custody_accounts%rowtype;
-  v_latest_profile_version integer;
-  v_link_id uuid;
-  v_readiness jsonb;
+  v_actor uuid;
+  v_role albukhr_security.financial_control_role_catalog%rowtype;
+  v_grant albukhr_security.financial_control_role_grants%rowtype;
+  v_request_id uuid;
+  v_grant_id uuid;
+  v_revocation_id uuid;
+  v_active_super_admin_count bigint;
+  v_authorization_mode text;
+  v_initial_status text;
+  v_now timestamptz := pg_catalog.now();
 BEGIN
-  IF v_actor IS NULL OR coalesce(auth.jwt()->>'aal','aal1') <> 'aal2' THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'authorized',false,
-      'message','An authenticated AAL2 Mainnet Admin is required.'
-    );
-  END IF;
+  v_actor := albukhr_security.assert_financial_control_super_admin();
 
-  SELECT * INTO v_profile
-  FROM albukhr_security.external_project_custody_profiles p
-  WHERE p.id = p_profile_id
-    AND p.network = 'mainnet'
-  FOR UPDATE;
-
-  IF NOT FOUND OR v_profile.project_id IS NULL THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','A converted Mainnet External custody profile is required.'
-    );
-  END IF;
-
-  IF NOT albukhr_security.external_project_custody_profile_project_binding(v_profile.id) THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','Custody profile project binding does not match the exact converted External Mainnet project.'
-    );
-  END IF;
-
-  v_actor := albukhr_security.require_financial_custody_role(
-    'finance_treasury',v_profile.project_id
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('albukhr:financial-control:super-admin-mode',0)
   );
+  SELECT pg_catalog.count(DISTINCT ara.user_id)
+    INTO v_active_super_admin_count
+  FROM albukhr_security.admin_users au
+  JOIN albukhr_security.admin_role_assignments ara ON ara.user_id = au.user_id
+  WHERE au.status::text = 'active'
+    AND ara.role = 'super_admin'::albukhr_security.admin_role
+    AND ara.active = true
+    AND ara.revoked_at IS NULL;
 
-  SELECT coalesce(max(p.version_number),0)
-    INTO v_latest_profile_version
-  FROM albukhr_security.external_project_custody_profiles p
-  WHERE p.application_id = v_profile.application_id
-    AND p.network = 'mainnet';
-
-  IF v_profile.version_number <> v_latest_profile_version
-     OR v_profile.status NOT IN ('in_progress','blocked')
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','Only the latest in-progress or blocked custody profile can receive account links.'
-    );
+  IF v_active_super_admin_count < 1 THEN
+    RAISE EXCEPTION 'An active Mainnet Super Admin is required.' USING errcode = '42501';
+  ELSIF v_active_super_admin_count = 1 THEN
+    v_authorization_mode := 'single_super_admin';
+    v_initial_status := 'approved';
+  ELSE
+    v_authorization_mode := 'dual_super_admin';
+    v_initial_status := 'pending_second_approval';
   END IF;
 
-  IF coalesce(p_metadata,'{}'::jsonb) = 'null'::jsonb
-     OR pg_catalog.jsonb_typeof(coalesce(p_metadata,'{}'::jsonb)) <> 'object'
-     OR coalesce(pg_catalog.length(pg_catalog.btrim(p_reason)),0) < 3
-     OR pg_catalog.length(pg_catalog.btrim(p_reason)) > 2000
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','A valid reason and JSON object metadata are required.'
-    );
+  IF coalesce(p_request_type,'') NOT IN ('grant','revoke') THEN
+    RAISE EXCEPTION 'Request type must be grant or revoke.' USING errcode = '22023';
   END IF;
-
-  IF p_purpose_code NOT IN (
-    'principal_custody','project_operating','investor_escrow',
-    'reward_reserve','withdrawal_liquidity_reserve','general_treasury',
-    'payout_clearing'
-  ) THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','Invalid External custody account purpose.'
-    );
+  IF p_target_user_id IS NULL OR p_target_user_id = v_actor THEN
+    RAISE EXCEPTION 'The target admin must be a different user from the Super Admin.' USING errcode = '22023';
   END IF;
-
-  IF p_purpose_code = 'principal_custody'
-     AND p_is_required IS DISTINCT FROM true
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','The principal custody account link must be required.'
-    );
-  END IF;
-
-  IF p_purpose_code = 'investor_escrow'
-     AND (
-       p_is_required IS DISTINCT FROM true
-       OR v_profile.custody_model NOT IN ('escrow','controlled_release')
-     )
-  THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,
-      'message','Investor escrow must be required and must match an escrow or controlled-release custody model.'
-    );
-  END IF;
-
-  SELECT * INTO v_account
-  FROM albukhr_security.financial_custody_accounts a
-  WHERE a.id = p_account_id
-    AND a.project_id = v_profile.project_id
-    AND a.network = 'mainnet'
-    AND a.asset_code = 'PI'
-  FOR SHARE;
-
-  IF NOT FOUND THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','The selected Global Custody account is not registered for this exact Mainnet External project and PI asset.'
-    );
-  END IF;
-
-  IF v_account.version_number <> (
-    SELECT max(a2.version_number)
-    FROM albukhr_security.financial_custody_accounts a2
-    WHERE a2.project_id = v_account.project_id
-      AND a2.network = v_account.network
-      AND a2.asset_code = v_account.asset_code
-      AND a2.fund_class = v_account.fund_class
-      AND a2.account_reference = v_account.account_reference
-  ) THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,'message','Only the latest version of a Global Custody account may be linked.'
-    );
-  END IF;
-
-  IF NOT albukhr_security.financial_custody_account_is_verified(
-    v_account.id,v_profile.project_id
-  ) THEN
-    RETURN pg_catalog.jsonb_build_object(
-      'success',false,
-      'message','The Global Custody account is not fully verified. Ownership, control, fund segregation, current balance evidence, independent review and Governance verification are required.'
-    );
-  END IF;
-
-  IF p_purpose_code = 'investor_escrow' THEN
-    IF v_account.fund_class <> 'escrow'
-       OR v_account.custody_model NOT IN ('escrow','controlled_release')
-       OR v_account.account_type <> 'escrow_account'
-    THEN
-      RETURN pg_catalog.jsonb_build_object(
-        'success',false,'message','Investor escrow must link to a verified PI escrow account with a matching custody model.'
-      );
-    END IF;
-  ELSIF p_purpose_code = 'principal_custody' THEN
-    IF v_account.fund_class <> 'principal' THEN
-      RETURN pg_catalog.jsonb_build_object(
-        'success',false,'message','Principal custody requires the principal fund class.'
-      );
-    END IF;
-
-    IF v_profile.custody_model = 'third_party_custodian'
-       AND (
-         v_account.custody_model <> 'third_party_custodian'
-         OR v_account.account_type NOT IN ('custodial_wallet','third_party_account')
-       )
-    THEN
-      RETURN pg_catalog.jsonb_build_object(
-        'success',false,'message','Third-party custody requires a verified third-party PI account.'
-      );
-    END IF;
+  IF length(btrim(coalesce(p_reason,''))) < 10 OR length(btrim(p_reason)) > 2000 THEN
+    RAISE EXCEPTION 'A reason between 10 and 2,000 characters is required.' USING errcode = '22023';
   END IF;
 
   PERFORM pg_catalog.pg_advisory_xact_lock(
-    pg_catalog.hashtextextended(
-      'external-custody-link:'||v_profile.id::text||':'||
-      v_account.id::text||':'||p_purpose_code,
-      0
-    )
+    pg_catalog.hashtextextended('financial-control-role:' || p_target_user_id::text,0)
   );
 
-  INSERT INTO albukhr_security.external_project_custody_account_links (
-    profile_id,application_id,project_id,network,asset_code,
-    account_id,fund_class,account_reference,purpose_code,
-    is_required,linked_by,reason,metadata
+  IF NOT EXISTS (
+    SELECT 1 FROM albukhr_security.admin_users au
+    WHERE au.user_id = p_target_user_id
+      AND au.status::text = 'active'
+      AND au.mfa_required = true
+  ) THEN
+    RAISE EXCEPTION 'Target must be an active ALBUKHR Admin with mandatory MFA.' USING errcode = '22023';
+  END IF;
+
+  SELECT * INTO v_role
+  FROM albukhr_security.financial_control_role_catalog c
+  WHERE c.role_code = p_role_code AND c.enabled = true;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Financial control role is unknown or disabled.' USING errcode = '22023';
+  END IF;
+
+  IF coalesce(p_scope_type,'') NOT IN ('global','project')
+     OR (p_scope_type = 'global' AND p_project_id IS NOT NULL)
+     OR (p_scope_type = 'project' AND p_project_id IS NULL)
+  THEN
+    RAISE EXCEPTION 'Role scope must be global with no project, or project-scoped with a project ID.' USING errcode = '22023';
+  END IF;
+
+  IF p_scope_type = 'project' AND NOT EXISTS (
+    SELECT 1 FROM public.projects p
+    WHERE p.id = p_project_id
+      AND lower(btrim(p.network)) = 'mainnet'
+      AND lower(btrim(p.status)) IN ('approved','active')
+  ) THEN
+    RAISE EXCEPTION 'Project scope must reference an approved or active Mainnet project.' USING errcode = '22023';
+  END IF;
+
+  IF p_request_type = 'grant' THEN
+    IF p_target_grant_id IS NOT NULL THEN
+      RAISE EXCEPTION 'Grant requests cannot include an existing grant ID.' USING errcode = '22023';
+    END IF;
+    IF EXISTS (
+      SELECT 1
+      FROM albukhr_security.financial_control_role_grants g
+      WHERE g.target_user_id = p_target_user_id
+        AND (
+          p_scope_type = 'global'
+          OR g.scope_type = 'global'
+          OR (g.scope_type = 'project' AND p_scope_type = 'project' AND g.project_id = p_project_id)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM albukhr_security.financial_control_role_revocations r
+          WHERE r.grant_id = g.id
+        )
+    ) THEN
+      RAISE EXCEPTION 'Target already holds a conflicting financial control role in this scope.' USING errcode = '23505';
+    END IF;
+  ELSE
+    IF p_target_grant_id IS NULL THEN
+      RAISE EXCEPTION 'A revoke request must identify the exact active role grant.' USING errcode = '22023';
+    END IF;
+    SELECT * INTO v_grant
+    FROM albukhr_security.financial_control_role_grants g
+    WHERE g.id = p_target_grant_id
+      AND g.target_user_id = p_target_user_id
+      AND g.role_code = p_role_code
+      AND g.scope_type = p_scope_type
+      AND g.project_id IS NOT DISTINCT FROM p_project_id
+    FOR UPDATE;
+    IF NOT FOUND OR EXISTS (
+      SELECT 1 FROM albukhr_security.financial_control_role_revocations r
+      WHERE r.grant_id = p_target_grant_id
+    ) THEN
+      RAISE EXCEPTION 'The referenced financial control grant is not active or does not match the target and scope.' USING errcode = '22023';
+    END IF;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM albukhr_security.financial_control_role_change_requests q
+    WHERE q.status = 'pending_second_approval'
+      AND q.target_user_id = p_target_user_id
+      AND q.role_code = p_role_code
+      AND q.scope_type = p_scope_type
+      AND q.project_id IS NOT DISTINCT FROM p_project_id
+  ) THEN
+    RAISE EXCEPTION 'A pending change request already exists for this target role and scope.' USING errcode = '23505';
+  END IF;
+
+  INSERT INTO albukhr_security.financial_control_role_change_requests (
+    request_type,role_code,target_user_id,scope_type,project_id,target_grant_id,
+    reason,requested_by,authorization_mode,status,approved_by,approved_at
   ) VALUES (
-    v_profile.id,v_profile.application_id,v_profile.project_id,'mainnet','PI',
-    v_account.id,v_account.fund_class,v_account.account_reference,p_purpose_code,
-    p_is_required,v_actor,pg_catalog.btrim(p_reason),coalesce(p_metadata,'{}'::jsonb)
+    p_request_type,p_role_code,p_target_user_id,p_scope_type,p_project_id,p_target_grant_id,
+    btrim(p_reason),v_actor,v_authorization_mode,v_initial_status,
+    CASE WHEN v_authorization_mode = 'single_super_admin' THEN v_actor ELSE NULL END,
+    CASE WHEN v_authorization_mode = 'single_super_admin' THEN v_now ELSE NULL END
   )
-  RETURNING id INTO v_link_id;
+  RETURNING id INTO v_request_id;
 
-  PERFORM albukhr_security.external_application_log(
-    v_profile.application_id,
-    v_actor,
-    'external_global_custody_account_linked',
-    NULL,
-    NULL,
+  INSERT INTO albukhr_security.financial_control_role_change_events (
+    request_id,event_type,actor_user_id,reason,event_payload
+  ) VALUES (
+    v_request_id,'request_created',v_actor,btrim(p_reason),
     pg_catalog.jsonb_build_object(
-      'profile_id',v_profile.id,
-      'profile_version',v_profile.version_number,
-      'project_id',v_profile.project_id,
-      'account_link_id',v_link_id,
-      'account_id',v_account.id,
-      'account_version',v_account.version_number,
-      'fund_class',v_account.fund_class,
-      'purpose_code',p_purpose_code,
-      'is_required',p_is_required,
-      'network','mainnet',
-      'asset_code','PI',
-      'authorization_scope','project_finance_treasury'
+      'request_type',p_request_type,
+      'role_code',p_role_code,
+      'target_user_id',p_target_user_id,
+      'scope_type',p_scope_type,
+      'project_id',p_project_id,
+      'target_grant_id',p_target_grant_id,
+      'authorization_mode',v_authorization_mode,
+      'network','mainnet'
     )
   );
 
-  v_readiness := albukhr_security.external_project_global_custody_readiness(v_profile.id);
+  IF v_authorization_mode = 'single_super_admin' THEN
+    IF p_request_type = 'grant' THEN
+      INSERT INTO albukhr_security.financial_control_role_grants (
+        request_id,network,role_code,target_user_id,scope_type,project_id,
+        requested_by,approved_by,authorization_mode
+      ) VALUES (
+        v_request_id,'mainnet',p_role_code,p_target_user_id,p_scope_type,p_project_id,
+        v_actor,v_actor,'single_super_admin'
+      ) RETURNING id INTO v_grant_id;
+    ELSE
+      INSERT INTO albukhr_security.financial_control_role_revocations (
+        request_id,grant_id,network,target_user_id,role_code,scope_type,project_id,
+        requested_by,approved_by,authorization_mode
+      ) VALUES (
+        v_request_id,v_grant.id,'mainnet',p_target_user_id,p_role_code,p_scope_type,p_project_id,
+        v_actor,v_actor,'single_super_admin'
+      ) RETURNING id INTO v_revocation_id;
+    END IF;
+
+    INSERT INTO albukhr_security.financial_control_role_change_events (
+      request_id,event_type,actor_user_id,reason,event_payload
+    ) VALUES (
+      v_request_id,'request_approved',v_actor,
+      'Approved by the sole active Mainnet AAL2 Super Admin under the single-Super-Admin governance rule.',
+      pg_catalog.jsonb_build_object(
+        'request_type',p_request_type,
+        'role_code',p_role_code,
+        'target_user_id',p_target_user_id,
+        'grant_id',v_grant_id,
+        'revocation_id',v_revocation_id,
+        'authorization_mode','single_super_admin',
+        'network','mainnet'
+      )
+    );
+  END IF;
 
   RETURN pg_catalog.jsonb_build_object(
     'success',true,
-    'account_link_id',v_link_id,
-    'profile_id',v_profile.id,
-    'account_id',v_account.id,
-    'purpose_code',p_purpose_code,
-    'global_custody_readiness',v_readiness
+    'request_id',v_request_id,
+    'status',v_initial_status,
+    'request_type',p_request_type,
+    'role_code',p_role_code,
+    'target_user_id',p_target_user_id,
+    'scope_type',p_scope_type,
+    'project_id',p_project_id,
+    'grant_id',v_grant_id,
+    'revocation_id',v_revocation_id,
+    'authorization_mode',v_authorization_mode,
+    'requires_distinct_super_admin_approval',(v_authorization_mode = 'dual_super_admin')
   );
 END;
 $function$;
 
-REVOKE ALL ON FUNCTION albukhr_security.get_financial_custody_project_directory() FROM PUBLIC, anon, service_role;
-REVOKE ALL ON FUNCTION albukhr_security.get_financial_custody_project_workspace(uuid) FROM PUBLIC, anon, service_role;
-REVOKE ALL ON FUNCTION albukhr_security.link_external_project_custody_account_by_finance(uuid,uuid,text,boolean,text,jsonb) FROM PUBLIC, anon, service_role;
+CREATE OR REPLACE FUNCTION albukhr_security.approve_financial_control_role_change(p_request_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+DECLARE
+  v_actor uuid;
+  v_request albukhr_security.financial_control_role_change_requests%rowtype;
+  v_grant albukhr_security.financial_control_role_grants%rowtype;
+  v_grant_id uuid;
+  v_revocation_id uuid;
+BEGIN
+  v_actor := albukhr_security.assert_financial_control_super_admin();
 
-GRANT EXECUTE ON FUNCTION albukhr_security.get_financial_custody_project_directory() TO authenticated;
-GRANT EXECUTE ON FUNCTION albukhr_security.get_financial_custody_project_workspace(uuid) TO authenticated;
-GRANT EXECUTE ON FUNCTION albukhr_security.link_external_project_custody_account_by_finance(uuid,uuid,text,boolean,text,jsonb) TO authenticated;
+  SELECT * INTO v_request
+  FROM albukhr_security.financial_control_role_change_requests q
+  WHERE q.id = p_request_id AND q.network = 'mainnet'
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Financial control role request was not found on Mainnet.' USING errcode = 'P0002';
+  END IF;
+  IF v_request.status <> 'pending_second_approval'
+     OR v_request.authorization_mode <> 'dual_super_admin' THEN
+    RAISE EXCEPTION 'Only requests awaiting dual Super Admin approval can be approved.' USING errcode = '55000';
+  END IF;
+  IF v_actor = v_request.requested_by OR v_actor = v_request.target_user_id THEN
+    RAISE EXCEPTION 'The requester and the target admin cannot approve this request.' USING errcode = '42501';
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('financial-control-role:' || v_request.target_user_id::text,0)
+  );
+
+  IF NOT EXISTS (
+    SELECT 1 FROM albukhr_security.admin_users au
+    WHERE au.user_id = v_request.target_user_id
+      AND au.status::text = 'active'
+      AND au.mfa_required = true
+  ) THEN
+    RAISE EXCEPTION 'Target admin is no longer active or mandatory MFA is disabled.' USING errcode = '55000';
+  END IF;
+
+  IF v_request.scope_type = 'project' AND NOT EXISTS (
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_request.project_id
+      AND lower(btrim(p.network)) = 'mainnet'
+      AND lower(btrim(p.status)) IN ('approved','active')
+  ) THEN
+    RAISE EXCEPTION 'Project scope is no longer eligible on Mainnet.' USING errcode = '55000';
+  END IF;
+
+  IF v_request.request_type = 'grant' THEN
+    IF EXISTS (
+      SELECT 1
+      FROM albukhr_security.financial_control_role_grants g
+      WHERE g.target_user_id = v_request.target_user_id
+        AND (
+          v_request.scope_type = 'global'
+          OR g.scope_type = 'global'
+          OR (g.scope_type = 'project' AND v_request.scope_type = 'project' AND g.project_id = v_request.project_id)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM albukhr_security.financial_control_role_revocations r
+          WHERE r.grant_id = g.id
+        )
+    ) THEN
+      RAISE EXCEPTION 'Target acquired a conflicting financial control role while this request was pending.' USING errcode = '23505';
+    END IF;
+
+    INSERT INTO albukhr_security.financial_control_role_grants (
+      request_id,network,role_code,target_user_id,scope_type,project_id,
+      requested_by,approved_by,authorization_mode
+    ) VALUES (
+      v_request.id,'mainnet',v_request.role_code,v_request.target_user_id,
+      v_request.scope_type,v_request.project_id,v_request.requested_by,v_actor,
+      'dual_super_admin'
+    ) RETURNING id INTO v_grant_id;
+  ELSE
+    SELECT * INTO v_grant
+    FROM albukhr_security.financial_control_role_grants g
+    WHERE g.id = v_request.target_grant_id
+      AND g.target_user_id = v_request.target_user_id
+      AND g.role_code = v_request.role_code
+      AND g.scope_type = v_request.scope_type
+      AND g.project_id IS NOT DISTINCT FROM v_request.project_id
+    FOR UPDATE;
+
+    IF NOT FOUND OR EXISTS (
+      SELECT 1 FROM albukhr_security.financial_control_role_revocations r
+      WHERE r.grant_id = v_request.target_grant_id
+    ) THEN
+      RAISE EXCEPTION 'The role grant was already revoked or no longer matches the request.' USING errcode = '55000';
+    END IF;
+
+    INSERT INTO albukhr_security.financial_control_role_revocations (
+      request_id,grant_id,network,target_user_id,role_code,scope_type,project_id,
+      requested_by,approved_by,authorization_mode
+    ) VALUES (
+      v_request.id,v_grant.id,'mainnet',v_request.target_user_id,v_request.role_code,
+      v_request.scope_type,v_request.project_id,v_request.requested_by,v_actor,
+      'dual_super_admin'
+    ) RETURNING id INTO v_revocation_id;
+  END IF;
+
+  UPDATE albukhr_security.financial_control_role_change_requests
+  SET status = 'approved',approved_by = v_actor,approved_at = pg_catalog.now()
+  WHERE id = v_request.id;
+
+  INSERT INTO albukhr_security.financial_control_role_change_events (
+    request_id,event_type,actor_user_id,reason,event_payload
+  ) VALUES (
+    v_request.id,'request_approved',v_actor,
+    'Approved by a second independent AAL2 Super Admin.',
+    pg_catalog.jsonb_build_object(
+      'request_type',v_request.request_type,
+      'role_code',v_request.role_code,
+      'target_user_id',v_request.target_user_id,
+      'grant_id',v_grant_id,
+      'revocation_id',v_revocation_id,
+      'authorization_mode','dual_super_admin',
+      'network','mainnet'
+    )
+  );
+
+  RETURN pg_catalog.jsonb_build_object(
+    'success',true,
+    'request_id',v_request.id,
+    'status','approved',
+    'request_type',v_request.request_type,
+    'grant_id',v_grant_id,
+    'revocation_id',v_revocation_id,
+    'requested_by',v_request.requested_by,
+    'approved_by',v_actor,
+    'authorization_mode','dual_super_admin'
+  );
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION albukhr_security.reject_financial_control_role_change(
+  p_request_id uuid,
+  p_rejection_reason text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+DECLARE
+  v_actor uuid;
+  v_request albukhr_security.financial_control_role_change_requests%rowtype;
+BEGIN
+  v_actor := albukhr_security.assert_financial_control_super_admin();
+
+  IF length(btrim(coalesce(p_rejection_reason,''))) < 10
+     OR length(btrim(p_rejection_reason)) > 2000 THEN
+    RAISE EXCEPTION 'A rejection reason between 10 and 2,000 characters is required.' USING errcode = '22023';
+  END IF;
+
+  SELECT * INTO v_request
+  FROM albukhr_security.financial_control_role_change_requests q
+  WHERE q.id = p_request_id AND q.network = 'mainnet'
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Financial control role request was not found on Mainnet.' USING errcode = 'P0002';
+  END IF;
+  IF v_request.status <> 'pending_second_approval'
+     OR v_request.authorization_mode <> 'dual_super_admin' THEN
+    RAISE EXCEPTION 'Only requests awaiting dual Super Admin approval can be rejected.' USING errcode = '55000';
+  END IF;
+  IF v_actor = v_request.requested_by OR v_actor = v_request.target_user_id THEN
+    RAISE EXCEPTION 'The requester and target admin cannot reject this request.' USING errcode = '42501';
+  END IF;
+
+  UPDATE albukhr_security.financial_control_role_change_requests
+  SET status = 'rejected',
+      rejected_by = v_actor,
+      rejected_at = pg_catalog.now(),
+      rejection_reason = btrim(p_rejection_reason)
+  WHERE id = v_request.id;
+
+  INSERT INTO albukhr_security.financial_control_role_change_events (
+    request_id,event_type,actor_user_id,reason,event_payload
+  ) VALUES (
+    v_request.id,'request_rejected',v_actor,btrim(p_rejection_reason),
+    pg_catalog.jsonb_build_object(
+      'request_type',v_request.request_type,
+      'role_code',v_request.role_code,
+      'target_user_id',v_request.target_user_id,
+      'authorization_mode','dual_super_admin',
+      'network','mainnet'
+    )
+  );
+
+  RETURN pg_catalog.jsonb_build_object(
+    'success',true,
+    'request_id',v_request.id,
+    'status','rejected',
+    'rejected_by',v_actor,
+    'authorization_mode','dual_super_admin'
+  );
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION albukhr_security.get_financial_control_role_workspace()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+DECLARE
+  v_actor uuid;
+  v_catalog jsonb;
+  v_pending jsonb;
+  v_active_grants jsonb;
+  v_recent_events jsonb;
+  v_active_super_admin_count bigint;
+BEGIN
+  v_actor := albukhr_security.assert_financial_control_super_admin();
+
+  SELECT pg_catalog.count(DISTINCT ara.user_id)
+    INTO v_active_super_admin_count
+  FROM albukhr_security.admin_users au
+  JOIN albukhr_security.admin_role_assignments ara ON ara.user_id = au.user_id
+  WHERE au.status::text = 'active'
+    AND ara.role = 'super_admin'::albukhr_security.admin_role
+    AND ara.active = true
+    AND ara.revoked_at IS NULL;
+
+  SELECT coalesce(pg_catalog.jsonb_agg(to_jsonb(c) ORDER BY c.role_code),'[]'::jsonb)
+  INTO v_catalog
+  FROM albukhr_security.financial_control_role_catalog c
+  WHERE c.enabled = true;
+
+  SELECT coalesce(pg_catalog.jsonb_agg(
+    pg_catalog.jsonb_build_object(
+      'request_id',q.id,'request_type',q.request_type,'role_code',q.role_code,
+      'target_user_id',q.target_user_id,'scope_type',q.scope_type,'project_id',q.project_id,
+      'reason',q.reason,'requested_by',q.requested_by,'requested_at',q.requested_at,
+      'status',q.status,'target_grant_id',q.target_grant_id,
+      'authorization_mode',q.authorization_mode
+    ) ORDER BY q.requested_at
+  ),'[]'::jsonb)
+  INTO v_pending
+  FROM albukhr_security.financial_control_role_change_requests q
+  WHERE q.network = 'mainnet'
+    AND q.status = 'pending_second_approval';
+
+  SELECT coalesce(pg_catalog.jsonb_agg(
+    pg_catalog.jsonb_build_object(
+      'grant_id',g.id,'role_code',g.role_code,'target_user_id',g.target_user_id,
+      'scope_type',g.scope_type,'project_id',g.project_id,
+      'requested_by',g.requested_by,'approved_by',g.approved_by,
+      'authorization_mode',g.authorization_mode,'granted_at',g.granted_at
+    ) ORDER BY g.granted_at DESC
+  ),'[]'::jsonb)
+  INTO v_active_grants
+  FROM albukhr_security.financial_control_role_grants g
+  WHERE g.network = 'mainnet'
+    AND NOT EXISTS (
+      SELECT 1 FROM albukhr_security.financial_control_role_revocations r
+      WHERE r.grant_id = g.id
+    );
+
+  SELECT coalesce(pg_catalog.jsonb_agg(
+    pg_catalog.jsonb_build_object(
+      'event_id',e.id,'request_id',e.request_id,'event_type',e.event_type,
+      'actor_user_id',e.actor_user_id,'reason',e.reason,'event_payload',e.event_payload,
+      'created_at',e.created_at
+    ) ORDER BY e.created_at DESC
+  ),'[]'::jsonb)
+  INTO v_recent_events
+  FROM (
+    SELECT * FROM albukhr_security.financial_control_role_change_events
+    ORDER BY created_at DESC LIMIT 100
+  ) e;
+
+  RETURN pg_catalog.jsonb_build_object(
+    'success',true,
+    'network','mainnet',
+    'viewer_user_id',v_actor,
+    'active_super_admin_count',v_active_super_admin_count,
+    'authorization_mode',CASE WHEN v_active_super_admin_count = 1
+                              THEN 'single_super_admin'
+                              ELSE 'dual_super_admin' END,
+    'catalog',v_catalog,
+    'pending_requests',v_pending,
+    'active_assignments',v_active_grants,
+    'recent_events',v_recent_events
+  );
+END;
+$function$;
 
 COMMIT;
