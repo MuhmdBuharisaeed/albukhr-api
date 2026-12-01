@@ -97,16 +97,16 @@ test("completed Internal Liquidity payment requires verified transaction and exa
       cancelled: false,
       user_cancelled: false
     },
-    transaction: { verified: true, txid: "stellar-or-pi-chain-tx-001" }
+    transaction: { verified: true, txid: "pi-mainnet-tx-001" }
   });
-  const result = verifyMainnetU2APaymentDTO(completed, { ...expected, requireApproved: true, requireCompleted: true, txid: "stellar-or-pi-chain-tx-001" });
+  const result = verifyMainnetU2APaymentDTO(completed, { ...expected, requireApproved: true, requireCompleted: true, txid: "pi-mainnet-tx-001" });
   assert.equal(result.status, "completed");
-  assert.equal(result.transactionId, "stellar-or-pi-chain-tx-001");
-  assert.throws(() => verifyMainnetU2APaymentDTO({ ...completed, transaction: { verified: false, txid: "stellar-or-pi-chain-tx-001" } }, { ...expected, requireCompleted: true }));
+  assert.equal(result.transactionId, "pi-mainnet-tx-001");
+  assert.throws(() => verifyMainnetU2APaymentDTO({ ...completed, transaction: { verified: false, txid: "pi-mainnet-tx-001" } }, { ...expected, requireCompleted: true }));
   assert.throws(() => verifyMainnetU2APaymentDTO(completed, { ...expected, requireCompleted: true, txid: "different-txid" }));
 });
 
-test("all three U2A gateway routes use immutable bindings and no recipient aliases", () => {
+test("all three existing U2A gateway routes use immutable bindings and no recipient aliases", () => {
   const core = fs.readFileSync(path.join(root, "src/financial-gateway.js"), "utf8");
   const internal = fs.readFileSync(path.join(root, "src/internal-investment-gateway.js"), "utf8");
   const liquidity = fs.readFileSync(path.join(root, "src/internal-liquidity-gateway.js"), "utf8");
@@ -142,4 +142,59 @@ test("Internal project workflows remain separately scoped", () => {
   assert.match(liquidity, /settle_internal_project_liquidity_payment/);
   assert.match(liquidity, /get_internal_project_liquidity_workspace/);
   assert.match(liquidity, /assertServerAuthoritativeLiquidityAmount/);
+});
+
+test("Core Liquidity U2A is mounted additively beside Core investment", () => {
+  const financial = fs.readFileSync(path.join(root, "src/financial-gateway.js"), "utf8");
+  const liquidity = fs.readFileSync(path.join(root, "src/core-liquidity-gateway.js"), "utf8");
+  assert.match(financial, /require\("\.\/core-liquidity-gateway"\)/);
+  assert.match(financial, /CORE_LIQUIDITY_U2A_ENABLED/);
+  assert.match(financial, /if \(coreLiquidityU2aEnabled\) \{/);
+  assert.match(financial, /router\.use\(coreLiquidityGatewayRouter\)/);
+  for (const route of [
+    'router.get("/api/core-liquidity-workspace",',
+    'router.get("/api/core-liquidity-history",',
+    'router.post("/api/core-liquidity-approve",',
+    'router.post("/api/core-liquidity-complete",'
+  ]) assert.ok(liquidity.includes(route), `missing Core liquidity route ${route}`);
+  assert.match(liquidity, /resolveMainnetReceivingWallet/);
+  assert.match(liquidity, /bindMainnetReceivingWalletPayment/);
+  assert.match(liquidity, /getMainnetReceivingWalletPaymentBinding/);
+  assert.match(liquidity, /verifyMainnetU2APaymentDTO/);
+  assert.match(liquidity, /settle_project_liquidity_payment/);
+});
+
+test("Core Liquidity is ledger-only and never creates a stake", () => {
+  const liquidity = fs.readFileSync(path.join(root, "src/core-liquidity-gateway.js"), "utf8");
+  assert.match(liquidity, /accounting_effect: "core_liquidity_only"/);
+  assert.match(liquidity, /stake_created: false/);
+  assert.doesNotMatch(liquidity, /create_stake_from_completed_payment|create_internal_stake_from_completed_payment|INSERT INTO public\.stakes/i);
+});
+
+test("new Core Liquidity payments fail closed without an immutable binding", () => {
+  const liquidity = fs.readFileSync(path.join(root, "src/core-liquidity-gateway.js"), "utf8");
+  const migration = fs.readFileSync(path.join(root, "migrations/mainnet_core_liquidity_global_wallet_binding_settlement_v1.sql"), "utf8");
+  const actionGuard = fs.readFileSync(path.join(root, "migrations/mainnet_core_liquidity_binding_action_and_treasury_alignment_guard_v1.sql"), "utf8");
+  assert.match(liquidity, /A new Core liquidity payment must be bound to the active Mainnet global receiving wallet/i);
+  assert.match(liquidity, /require_global_receiving_wallet_binding: true/);
+  assert.match(migration, /require_global_receiving_wallet_binding/);
+  assert.match(migration, /global_receiving_wallet_payment_bindings/);
+  assert.match(migration, /v_binding\.wallet_address/);
+  assert.match(actionGuard, /v_binding\.action <> 'add_liquidity'/);
+  assert.match(actionGuard, /CORE_LIQUIDITY_V1/);
+});
+
+test("Core liquidity settlement does not auto-activate an approved project", () => {
+  const migration = fs.readFileSync(path.join(root, "migrations/mainnet_core_liquidity_global_wallet_binding_settlement_v1.sql"), "utf8");
+  assert.match(migration, /project_status_unchanged/);
+  assert.match(migration, /stake_created/);
+  assert.doesNotMatch(migration, /UPDATE public\.projects\s+SET status\s*=\s*'active'/i);
+});
+
+test("in-flight Core Liquidity bindings remain valid across receiver rotation", () => {
+  const rotationCompat = fs.readFileSync(path.join(root, "migrations/mainnet_core_liquidity_binding_rotation_compat_v1.sql"), "utf8");
+  const liquidity = fs.readFileSync(path.join(root, "src/core-liquidity-gateway.js"), "utf8");
+  assert.match(rotationCompat, /Preserve immutable payment bindings across global receiving-wallet rotations/);
+  assert.match(liquidity, /binding\.walletAddress/);
+  assert.doesNotMatch(liquidity, /Treasury no longer matches this payment's immutable receiving-wallet binding/);
 });
