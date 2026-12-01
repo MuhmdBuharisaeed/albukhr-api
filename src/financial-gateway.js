@@ -1,6 +1,7 @@
 /* ALBUKHR Mainnet Core Financial Gateway
  * Full replacement — Mainnet global U2A receiving-wallet binding.
  * Existing Core investment, withdrawal, reconciliation, and A2U guard routes are retained.
+ * Core standalone liquidity U2A routes are mounted additively through their own gateway.
  */
 "use strict";
 
@@ -28,10 +29,24 @@ const {
   bindMainnetReceivingWalletPayment,
   getMainnetReceivingWalletPaymentBinding
 } = require("./global-receiving-wallet-payment");
+const { coreLiquidityGatewayRouter } = require("./core-liquidity-gateway");
 
 const router = express.Router();
 router.use(a2uReconciliationRouter);
 router.use(createStakingPolicyAcceptanceRouter({ supabase, getPioneer }));
+
+// Disabled by default. Do not enable until the Mainnet global receiver is
+// active, the Core treasury is aligned, and payment QA/go-live are approved.
+const coreLiquidityU2aEnabled =
+  String(process.env.CORE_LIQUIDITY_U2A_ENABLED || "").trim().toLowerCase() === "true";
+
+if (coreLiquidityU2aEnabled) {
+  router.use(coreLiquidityGatewayRouter);
+  console.log("[ALBUKHR API] Core Liquidity U2A gateway enabled.");
+} else {
+  console.log("[ALBUKHR API] Core Liquidity U2A gateway disabled.");
+}
+
 const MAINNET = "mainnet";
 const CORE_ACTION = "core_investment";
 const WITHDRAWAL_FEE_RATE = 0.01;
