@@ -14,6 +14,8 @@ const TEST_FILES = [
   "test/wallet-balance-service.test.js",
   "test/staking-policy-acceptance-core.test.js",
   "test/staking-duration-catalogue.test.js",
+  "test/global-receiving-wallet-payment.test.js",
+  "test/global-receiving-wallet-gateway-contract.test.js",
   "tests/a2u-reconciliation-inspector.test.js",
   "tests/a2u-reconciliation-router-transform.test.js",
   "tests/a2u-runtime-gate.test.js",
