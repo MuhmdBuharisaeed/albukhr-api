@@ -1,7 +1,8 @@
 /* ALBUKHR — Mainnet Core Project Liquidity U2A Gateway v1
  * Core liquidity contributions are settled only to the project liquidity
  * ledger and treasury. This gateway never creates an investment stake.
- * New payments require an immutable Mainnet global receiving-wallet binding.
+ * New payments require an immutable Mainnet global receiving-wallet binding
+ * containing an authorized Core readiness snapshot.
  */
 "use strict";
 
@@ -14,6 +15,11 @@ const {
   getMainnetReceivingWalletPaymentBinding,
   verifyMainnetU2APaymentDTO
 } = require("./global-receiving-wallet-payment");
+const {
+  getCoreProjectLiquidityPreflight,
+  requireAuthorizedCoreProjectReadiness,
+  validateCoreProjectLiquidityBinding
+} = require("./core-liquidity-readiness");
 
 const MAINNET = "mainnet";
 const ACTION = "add_liquidity";
@@ -80,6 +86,9 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
   const bindPaymentFn = overrides.bindMainnetReceivingWalletPayment || bindMainnetReceivingWalletPayment;
   const lookupBindingFn = overrides.getMainnetReceivingWalletPaymentBinding || getMainnetReceivingWalletPaymentBinding;
   const verifyDtoFn = overrides.verifyMainnetU2APaymentDTO || verifyMainnetU2APaymentDTO;
+  const getReadinessPreflightFn = overrides.getCoreProjectLiquidityPreflight || getCoreProjectLiquidityPreflight;
+  const validateBindingReadinessFn = overrides.validateCoreProjectLiquidityBinding || validateCoreProjectLiquidityBinding;
+  const requireAuthorizedReadinessFn = overrides.requireAuthorizedCoreProjectReadiness || requireAuthorizedCoreProjectReadiness;
 
   async function verifiedPiIdentity(req) {
     const token = requireBearer(req);
@@ -144,7 +153,7 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
     };
   }
 
-  function bindingMetadata(project) {
+  function bindingMetadata(project, readiness) {
     return {
       source: "albukhr-api",
       network: MAINNET,
@@ -153,7 +162,11 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
       project_code: project.project_code,
       project_type: "core",
       settlement_model: "core_project_liquidity_only",
-      stake_created: false
+      stake_created: false,
+      core_readiness_snapshot: {
+        snapshot_id: readiness.snapshotId,
+        content_sha256: readiness.contentSha256
+      }
     };
   }
 
@@ -174,6 +187,15 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
     });
   }
 
+  async function assertBoundPaymentReadiness(project, paymentId, identity, amount) {
+    return validateBindingReadinessFn(db, {
+      projectId: project.id,
+      paymentId,
+      payerPiUid: identity.pi_uid,
+      amount
+    });
+  }
+
   async function getExistingLiquidityPayment(paymentId) {
     const { data, error } = await db
       .from("project_liquidity_payments")
@@ -191,6 +213,7 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
       const projectCode = clean(req.query.project_code, "project_code", 100);
       const project = await getCoreProject(projectCode);
       const treasury = await getCoreTreasury(project.id);
+      const readiness = await getReadinessPreflightFn(db, project.id);
       const gap = Math.max(0, treasury.required_liquidity - treasury.verified_liquidity);
       let receivingWallet = { available: false, status: "not_available", wallet_aligned: false };
       try {
@@ -227,8 +250,15 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
             verified_liquidity: treasury.verified_liquidity,
             liquidity_gap: gap
           },
+          core_readiness: {
+            status: readiness.allowed ? "ready_for_liquidity" : "blocked",
+            authorized: readiness.allowed,
+            snapshot_id: readiness.allowed ? readiness.snapshotId : null,
+            snapshot_no: readiness.allowed ? readiness.snapshotNo : null,
+            blocker_count: readiness.blockers.length
+          },
           receiving_wallet: receivingWallet,
-          liquidity_contribution_ready: receivingWallet.available && receivingWallet.wallet_aligned && gap > 0,
+          liquidity_contribution_ready: readiness.allowed && receivingWallet.available && receivingWallet.wallet_aligned && gap > 0,
           accounting_effect: "core_liquidity_only",
           stake_created: false
         }
@@ -288,6 +318,7 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
       let expectedWallet;
 
       if (binding) {
+        await assertBoundPaymentReadiness(project, paymentId, identity, amount);
         expectedWallet = binding.walletAddress;
         if (binding.state === "settled" && state !== "completed") {
           throw httpError(409, "The receiving-wallet binding is settled but Pi Platform does not report a completed payment.");
@@ -296,6 +327,8 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
         if (state !== "pending") {
           throw httpError(409, "A new Core liquidity payment must be bound to the active Mainnet global receiving wallet before approval.");
         }
+        const readiness = await getReadinessPreflightFn(db, project.id);
+        const authorizedReadiness = requireAuthorizedReadinessFn(readiness);
         const registry = await resolveWalletFn(db);
         expectedWallet = registry.walletAddress;
         if (treasury.treasury_wallet !== expectedWallet) {
@@ -313,7 +346,7 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
           registryId: registry.registryId,
           registryVersion: registry.registryVersion,
           walletAddress: registry.walletAddress,
-          metadata: bindingMetadata(project)
+          metadata: bindingMetadata(project, authorizedReadiness)
         });
         expectedWallet = binding.walletAddress;
       }
@@ -374,6 +407,12 @@ function createCoreLiquidityGatewayRouter(overrides = {}) {
       const context = bindingContext({ project, paymentId, identity, amount });
       const binding = await lookupBindingFn(db, context);
       if (!binding) throw httpError(409, "Core liquidity payment has no immutable Mainnet global receiving-wallet binding.");
+
+      // A payment already bound while its snapshot was authorized may finish
+      // against that immutable snapshot; it does not need to pass a newer
+      // readiness snapshot after payment initiation.
+      await assertBoundPaymentReadiness(project, paymentId, identity, amount);
+
       const before = await getPaymentFn(paymentId);
       const expected = {
         paymentId,
