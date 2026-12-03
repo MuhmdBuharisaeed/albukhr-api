@@ -13,6 +13,7 @@ const ALLOWED_AREAS = new Set([
   "technology", "security", "business", "research", "design",
   "finance", "operations", "community", "agriculture", "legal"
 ]);
+const WALLET_ADDRESS_PATTERN = /^G[A-Z2-7]{55}$/;
 
 const submitLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -50,6 +51,13 @@ function normalizeAreas(value) {
   }
   return areas;
 }
+function normalizeWalletAddress(value) {
+  const address = String(value ?? "").trim().toUpperCase();
+  if (!WALLET_ADDRESS_PATTERN.test(address)) {
+    throw httpError(400, "Enter a valid 56-character Pi Mainnet public wallet address beginning with G.");
+  }
+  return address;
+}
 function requireBearer(req) {
   const authorization = String(req.headers.authorization || "").trim();
   if (!authorization.toLowerCase().startsWith("bearer ")) throw httpError(401, "Pi authentication is required.");
@@ -62,12 +70,20 @@ async function verifyPiIdentity(req) {
   try {
     pioneer = await getPioneer(requireBearer(req));
   } catch (error) {
-    console.warn("[CONTRIBUTOR APPLICATION] Pi token verification failed.", { status: error?.status });
+    console.warn("[CONTRIBUTOR APPLICATION] Pi token verification failed.", { status: error?.status, code: error?.code });
     throw httpError(401, "Pi Mainnet identity could not be verified.");
   }
   const piUid = String(pioneer?.uid || "").trim();
   if (!piUid || piUid.length > 200) throw httpError(401, "Verified Pi identity is unavailable.");
-  return { pi_uid: piUid };
+  const walletAddress = String(pioneer?.wallet_address || "").trim().toUpperCase();
+  if (walletAddress && !WALLET_ADDRESS_PATTERN.test(walletAddress)) {
+    throw httpError(401, "Pi returned an invalid public wallet address.");
+  }
+  return {
+    pi_uid: piUid,
+    username: pioneer?.username ? String(pioneer.username).trim() : null,
+    wallet_address: walletAddress || null
+  };
 }
 async function callRpc(name, params) {
   const result = await supabase.schema("albukhr_security").rpc(name, params);
@@ -83,50 +99,23 @@ function sendError(res, error, genericMessage) {
   const status = Number(error?.status);
   if (status >= 400 && status < 500) return res.status(status).json({ success: false, network: MAINNET, error: error.message });
   if (error?.code === "23505") {
-    return res.status(409).json({ success: false, network: MAINNET, error: "An active Contributor application already exists for this Pi identity." });
+    return res.status(409).json({ success: false, network: MAINNET, error: "An active Contributor application already exists for this Pi wallet address." });
   }
   console.error("[CONTRIBUTOR APPLICATION] Gateway failed.", { code: error?.code, message: error?.message });
   return res.status(502).json({ success: false, network: MAINNET, error: genericMessage });
 }
 
-// Guard the existing onboarding endpoints before the legacy gateway handles them.
-// This intentionally leaves their established handlers and response shapes untouched.
-router.use(async (req, res, next) => {
-  const protectedPaths = new Set([
-    "/api/contributor/bootstrap",
-    "/api/contributor/consent",
-    "/api/contributor/accept"
-  ]);
-  if (req.method !== "POST" || !protectedPaths.has(req.path)) return next();
-  try {
-    const identity = await verifyPiIdentity(req);
-    const input = requestBody(req);
-    const token = String(input.invitation_token ?? input.p_invitation_token ?? "").trim();
-    if (!token || token.length > 1024) throw httpError(400, "A valid Contributor invitation token is required.");
-    const data = await callRpc("gateway_assert_contributor_invitation_identity", {
-      p_pi_uid: identity.pi_uid,
-      p_invitation_token: token
-    });
-    if (data?.success !== true) {
-      return res.status(403).json({
-        success: false,
-        network: MAINNET,
-        error: data?.message || "Contributor invitation identity binding failed."
-      });
-    }
-    return next();
-  } catch (error) {
-    return sendError(res, error, "Contributor invitation identity could not be verified.");
-  }
-});
-
+// Pi authentication is intentionally deferred until the applicant opens a
+// one-time invitation in Pi Browser. This public Form One endpoint collects
+// an applicant-supplied wallet address; an Admin must verify migration before
+// approving or issuing an invitation. Service-role writes remain server-only.
 router.post("/api/contributor/applications", submitLimiter, async (req, res) => {
   try {
-    const identity = await verifyPiIdentity(req);
     const input = requestBody(req);
     const fullName = requiredText(input.full_name, "Full name", 2, 120);
     const email = requiredText(input.contact_email, "Contact email", 5, 254).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw httpError(400, "Enter a valid contact email address.");
+    const walletAddress = normalizeWalletAddress(input.pi_wallet_address);
     const country = requiredText(input.country, "Country", 2, 100);
     const occupation = requiredText(input.occupation, "Occupation", 2, 120);
     const primaryExpertise = requiredText(input.primary_expertise, "Primary expertise", 2, 120);
@@ -138,10 +127,10 @@ router.post("/api/contributor/applications", submitLimiter, async (req, res) => 
       throw httpError(400, "The current application privacy notice must be accepted.");
     }
 
-    const data = await callRpc("gateway_submit_contributor_application", {
-      p_pi_uid: identity.pi_uid,
+    const data = await callRpc("gateway_submit_contributor_preapplication", {
       p_full_name: fullName,
       p_contact_email: email,
+      p_pi_wallet_address: walletAddress,
       p_country: country,
       p_occupation: occupation,
       p_primary_expertise: primaryExpertise,
@@ -161,6 +150,9 @@ router.post("/api/contributor/applications", submitLimiter, async (req, res) => 
   }
 });
 
+// The status endpoint remains available to authenticated Mainnet users from
+// the legacy flow. The public pre-invitation form does not expose it because
+// it has no authenticated Pi identity yet.
 router.get("/api/contributor/application/status", statusLimiter, async (req, res) => {
   try {
     const identity = await verifyPiIdentity(req);
@@ -171,6 +163,39 @@ router.get("/api/contributor/application/status", statusLimiter, async (req, res
     return res.status(200).json({ success: true, network: MAINNET, data });
   } catch (error) {
     return sendError(res, error, "Contributor application status service is temporarily unavailable.");
+  }
+});
+
+// Keep the old email-bound invitation path for the Maitagogo-compatible flow,
+// and also bind new application invitations to the verified wallet address.
+// This guard runs before the established onboarding handlers in the API.
+router.use(async (req, res, next) => {
+  const protectedPaths = new Set([
+    "/api/contributor/bootstrap",
+    "/api/contributor/consent",
+    "/api/contributor/accept"
+  ]);
+  if (req.method !== "POST" || !protectedPaths.has(req.path)) return next();
+  try {
+    const identity = await verifyPiIdentity(req);
+    const input = requestBody(req);
+    const token = String(input.invitation_token ?? input.p_invitation_token ?? "").trim();
+    if (!token || token.length > 1024) throw httpError(400, "A valid Contributor invitation token is required.");
+    const data = await callRpc("gateway_assert_contributor_invitation_identity", {
+      p_pi_uid: identity.pi_uid,
+      p_invitation_token: token,
+      p_wallet_address: identity.wallet_address
+    });
+    if (data?.success !== true) {
+      return res.status(403).json({
+        success: false,
+        network: MAINNET,
+        error: data?.message || "Contributor invitation identity binding failed."
+      });
+    }
+    return next();
+  } catch (error) {
+    return sendError(res, error, "Contributor invitation identity could not be verified.");
   }
 });
 
