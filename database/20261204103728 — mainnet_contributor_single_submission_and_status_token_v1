@@ -1,0 +1,210 @@
+-- ALBUKHR Mainnet Contributor application single-submission guard + status lookup token.
+-- Applied to Mainnet project ribpntyqdleytsyktdfb on 2026-12-04.
+-- Additive only: no existing application rows or event records are deleted.
+BEGIN;
+
+ALTER TABLE albukhr_security.contributor_applications
+  ADD COLUMN IF NOT EXISTS status_lookup_token_hash text;
+
+COMMENT ON COLUMN albukhr_security.contributor_applications.status_lookup_token_hash IS
+  'SHA-256 hash of a random applicant-held token used only to retrieve this application status after refresh. Never expose this hash to the browser or Admin queue.';
+
+DO $constraint$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='albukhr_security.contributor_applications'::regclass
+      AND conname='contributor_applications_status_lookup_token_hash_check'
+  ) THEN
+    ALTER TABLE albukhr_security.contributor_applications
+      ADD CONSTRAINT contributor_applications_status_lookup_token_hash_check
+      CHECK (status_lookup_token_hash IS NULL OR status_lookup_token_hash ~ '^[0-9a-f]{64}$');
+  END IF;
+END;
+$constraint$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS contributor_applications_status_lookup_token_hash_uidx
+  ON albukhr_security.contributor_applications(status_lookup_token_hash)
+  WHERE status_lookup_token_hash IS NOT NULL;
+
+-- Serialize submissions for the same wallet, then inspect its latest application.
+-- Historical withdrawn applications remain preserved; they do not permit a retry.
+-- A retry is permitted only after the latest application itself has status=rejected.
+CREATE OR REPLACE FUNCTION albukhr_security.enforce_latest_contributor_application_rejected()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog','albukhr_security'
+AS $function$
+DECLARE
+  v_latest_status text;
+BEGIN
+  IF NEW.network <> 'mainnet' OR NEW.pi_wallet_address IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(
+    hashtext('contributor_application_wallet'),
+    hashtext(upper(trim(NEW.pi_wallet_address)))
+  );
+
+  SELECT a.status
+    INTO v_latest_status
+  FROM albukhr_security.contributor_applications a
+  WHERE a.network='mainnet'
+    AND upper(a.pi_wallet_address)=upper(trim(NEW.pi_wallet_address))
+  ORDER BY a.created_at DESC, a.id DESC
+  LIMIT 1;
+
+  IF FOUND AND v_latest_status <> 'rejected' THEN
+    RAISE EXCEPTION 'A new Contributor application is allowed only after the latest application has been rejected.'
+      USING ERRCODE='23505',
+            CONSTRAINT='contributor_applications_latest_rejected_only';
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+DROP TRIGGER IF EXISTS contributor_applications_latest_rejected_only_trg
+  ON albukhr_security.contributor_applications;
+
+CREATE TRIGGER contributor_applications_latest_rejected_only_trg
+BEFORE INSERT ON albukhr_security.contributor_applications
+FOR EACH ROW
+EXECUTE FUNCTION albukhr_security.enforce_latest_contributor_application_rejected();
+
+-- Atomic submit wrapper: delegates existing validation/insertion to the current
+-- 16-argument Mainnet RPC, then binds the status-token hash in the same transaction.
+CREATE OR REPLACE FUNCTION albukhr_security.gateway_submit_contributor_preapplication_with_status_token(
+  p_application jsonb,
+  p_status_lookup_token_hash text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog','albukhr_security','public','auth'
+AS $function$
+DECLARE
+  v_result jsonb;
+  v_application_id uuid;
+  v_updated integer;
+BEGIN
+  IF coalesce(auth.role(),'') <> 'service_role' THEN
+    RETURN jsonb_build_object('success',false,'message','Server authorization required.');
+  END IF;
+  IF p_status_lookup_token_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object('success',false,'message','Application status token is invalid.');
+  END IF;
+  IF jsonb_typeof(p_application) IS DISTINCT FROM 'object' THEN
+    RETURN jsonb_build_object('success',false,'message','Application payload is invalid.');
+  END IF;
+
+  v_result := albukhr_security.gateway_submit_contributor_preapplication(
+    p_application->>'full_name',
+    p_application->>'contact_email',
+    p_application->>'phone_number',
+    p_application->>'pi_wallet_address',
+    p_application->>'country',
+    p_application->>'state_region',
+    p_application->>'local_government_district',
+    p_application->>'city_town',
+    p_application->>'area_neighborhood',
+    p_application->>'occupation',
+    p_application->>'primary_expertise',
+    p_application->>'experience_summary',
+    p_application->'contribution_areas',
+    p_application->>'contribution_statement',
+    p_application->>'privacy_version',
+    coalesce((p_application->>'privacy_consent')::boolean,false)
+  );
+
+  IF coalesce((v_result->>'success')::boolean,false) IS NOT TRUE THEN
+    RETURN v_result;
+  END IF;
+
+  v_application_id := (v_result #>> '{application,application_id}')::uuid;
+  UPDATE albukhr_security.contributor_applications
+  SET status_lookup_token_hash=p_status_lookup_token_hash
+  WHERE id=v_application_id AND network='mainnet';
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  IF v_updated <> 1 THEN
+    RAISE EXCEPTION 'Could not bind the application status token.';
+  END IF;
+  RETURN v_result;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION albukhr_security.gateway_submit_contributor_preapplication_with_status_token(jsonb,text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION albukhr_security.gateway_submit_contributor_preapplication_with_status_token(jsonb,text)
+  TO service_role;
+
+-- Status lookup exposes only the reference/status envelope to the API service role.
+CREATE OR REPLACE FUNCTION albukhr_security.gateway_get_contributor_application_status(
+  p_status_lookup_token_hash text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO 'pg_catalog','albukhr_security','public','auth'
+AS $function$
+DECLARE
+  v_app albukhr_security.contributor_applications%rowtype;
+BEGIN
+  IF coalesce(auth.role(),'') <> 'service_role' THEN
+    RETURN jsonb_build_object('success',false,'message','Server authorization required.');
+  END IF;
+  IF p_status_lookup_token_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object('success',false,'message','Application status token is invalid.');
+  END IF;
+  SELECT * INTO v_app
+  FROM albukhr_security.contributor_applications
+  WHERE network='mainnet' AND status_lookup_token_hash=p_status_lookup_token_hash
+  LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('success',false,'message','No application status is available for this token.');
+  END IF;
+  RETURN jsonb_build_object(
+    'success',true,'network','mainnet',
+    'application',jsonb_build_object(
+      'application_ref',v_app.application_ref,
+      'status',v_app.status,
+      'applicant_status_message',v_app.applicant_status_message,
+      'submitted_at',v_app.created_at,
+      'updated_at',v_app.updated_at
+    )
+  );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION albukhr_security.gateway_get_contributor_application_status(text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION albukhr_security.gateway_get_contributor_application_status(text)
+  TO service_role;
+
+DO $verify$
+BEGIN
+  IF NOT has_function_privilege('service_role','albukhr_security.gateway_submit_contributor_preapplication_with_status_token(jsonb,text)','EXECUTE')
+     OR has_function_privilege('anon','albukhr_security.gateway_submit_contributor_preapplication_with_status_token(jsonb,text)','EXECUTE')
+     OR has_function_privilege('authenticated','albukhr_security.gateway_submit_contributor_preapplication_with_status_token(jsonb,text)','EXECUTE') THEN
+    RAISE EXCEPTION 'Submit wrapper permissions are not correctly restricted.';
+  END IF;
+  IF NOT has_function_privilege('service_role','albukhr_security.gateway_get_contributor_application_status(text)','EXECUTE')
+     OR has_function_privilege('anon','albukhr_security.gateway_get_contributor_application_status(text)','EXECUTE')
+     OR has_function_privilege('authenticated','albukhr_security.gateway_get_contributor_application_status(text)','EXECUTE') THEN
+    RAISE EXCEPTION 'Status lookup permissions are not correctly restricted.';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid='albukhr_security.contributor_applications'::regclass
+      AND tgname='contributor_applications_latest_rejected_only_trg'
+      AND NOT tgisinternal
+  ) THEN
+    RAISE EXCEPTION 'Latest-rejected-only insert guard was not installed.';
+  END IF;
+END;
+$verify$;
+
+COMMIT;
