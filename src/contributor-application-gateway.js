@@ -1,6 +1,7 @@
 /* ALBUKHR API — Contributor Form One gateway. Mainnet only. */
 "use strict";
 
+const crypto = require("crypto");
 const express = require("express");
 const rateLimit = require("express-rate-limit");
 const { getPioneer } = require("./pi-client");
@@ -29,6 +30,13 @@ const statusLimiter = rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
   message: { success: false, network: MAINNET, error: "Too many status requests. Please try again shortly." }
+});
+const restoreLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: { success: false, network: MAINNET, error: "Too many application restoration attempts. Please try again later." }
 });
 
 function httpError(status, message) {
@@ -60,7 +68,6 @@ function normalizeWalletAddress(value) {
   return address;
 }
 function normalizePhoneNumber(value) {
-  // Permit common visual separators on input, but persist a canonical E.164 value.
   const phone = String(value ?? "").trim().replace(/[\s().-]/g, "");
   if (!E164_PHONE_PATTERN.test(phone)) {
     throw httpError(400, "Enter a phone number in international E.164 format, e.g. +2348012345678.");
@@ -108,15 +115,18 @@ function sendError(res, error, genericMessage) {
   const status = Number(error?.status);
   if (status >= 400 && status < 500) return res.status(status).json({ success: false, network: MAINNET, error: error.message });
   if (error?.code === "23505") {
-    return res.status(409).json({ success: false, network: MAINNET, error: "An active Contributor application already exists for this Pi wallet address." });
+    return res.status(409).json({
+      success: false,
+      network: MAINNET,
+      error: "An application for this Pi Mainnet wallet is already on record. A new application may be submitted only after the latest application has been rejected."
+    });
   }
   console.error("[CONTRIBUTOR APPLICATION] Gateway failed.", { code: error?.code, message: error?.message });
   return res.status(502).json({ success: false, network: MAINNET, error: genericMessage });
 }
 
 // Pi authentication is intentionally deferred until the applicant opens a
-// one-time invitation in Pi Browser. Form One collects the public wallet and
-// complete contact/location profile; Admin independently verifies migration.
+// one-time invitation in Pi Browser. Form One collects public wallet and full profile.
 router.post("/api/contributor/applications", submitLimiter, async (req, res) => {
   try {
     const input = requestBody(req);
@@ -140,40 +150,91 @@ router.post("/api/contributor/applications", submitLimiter, async (req, res) => 
       throw httpError(400, "The current application privacy notice must be accepted.");
     }
 
-    // This exact 16-argument signature is the new Mainnet RPC. The old
-    // 11-argument database function remains temporarily for already-deployed
-    // clients during rollout; this gateway never calls the legacy signature.
-    const data = await callRpc("gateway_submit_contributor_preapplication", {
-      p_full_name: fullName,
-      p_contact_email: email,
-      p_phone_number: phoneNumber,
-      p_pi_wallet_address: walletAddress,
-      p_country: country,
-      p_state_region: stateRegion,
-      p_local_government_district: localGovernmentDistrict,
-      p_city_town: cityTown,
-      p_area_neighborhood: areaNeighborhood,
-      p_occupation: occupation,
-      p_primary_expertise: primaryExpertise,
-      p_experience_summary: experience,
-      p_contribution_areas: areas,
-      p_contribution_statement: statement,
-      p_privacy_version: privacyVersion,
-      p_privacy_consent: true
+    // The token is random and one-time per application record. Only its SHA-256
+    // hash is written to Supabase; the raw token is returned once to the applicant.
+    const statusLookupToken = crypto.randomBytes(32).toString("hex");
+    const statusLookupTokenHash = crypto.createHash("sha256").update(statusLookupToken, "utf8").digest("hex");
+    const application = {
+      full_name: fullName,
+      contact_email: email,
+      phone_number: phoneNumber,
+      pi_wallet_address: walletAddress,
+      country,
+      state_region: stateRegion,
+      local_government_district: localGovernmentDistrict,
+      city_town: cityTown,
+      area_neighborhood: areaNeighborhood,
+      occupation,
+      primary_expertise: primaryExpertise,
+      experience_summary: experience,
+      contribution_areas: areas,
+      contribution_statement: statement,
+      privacy_version: privacyVersion,
+      privacy_consent: true
+    };
+    const data = await callRpc("gateway_submit_contributor_preapplication_with_status_token", {
+      p_application: application,
+      p_status_lookup_token_hash: statusLookupTokenHash
     });
+
     if (data?.success !== true || !data?.application) {
-      const message = String(data?.message || "Contributor application could not be submitted.");
+      const message = data?.code === "duplicate_application"
+        ? "An application for this Pi Mainnet wallet is already on record. A new application may be submitted only after the latest application has been rejected."
+        : String(data?.message || "Contributor application could not be submitted.");
       return res.status(data?.code === "duplicate_application" ? 409 : 400).json({ success: false, network: MAINNET, error: message });
     }
-    return res.status(201).json({ success: true, network: MAINNET, data });
+    return res.status(201).json({ success: true, network: MAINNET, data, status_lookup_token: statusLookupToken });
   } catch (error) {
     return sendError(res, error, "Contributor application service is temporarily unavailable.");
   }
 });
 
-// The status endpoint remains available to authenticated Mainnet users from
-// the legacy flow. The public pre-invitation form does not expose it because
-// it has no authenticated Pi identity yet.
+// Legacy status restoration: validates the same contact email + public wallet
+// pair, returns only reference/status, and rotates the applicant-held status token.
+router.post("/api/contributor/application/restore", restoreLimiter, async (req, res) => {
+  try {
+    const input = requestBody(req);
+    const email = requiredText(input.contact_email, "Contact email", 5, 254).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw httpError(400, "Enter the contact email used in the application.");
+    }
+    const walletAddress = normalizeWalletAddress(input.pi_wallet_address);
+    const token = crypto.randomBytes(32).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(token, "utf8").digest("hex");
+    const data = await callRpc("gateway_restore_contributor_application_status", {
+      p_contact_email: email,
+      p_pi_wallet_address: walletAddress,
+      p_status_lookup_token_hash: tokenHash
+    });
+    if (data?.success !== true || !data?.application) {
+      return res.status(404).json({ success: false, network: MAINNET, error: data?.message || "Application status could not be restored." });
+    }
+    return res.status(200).json({ success: true, network: MAINNET, data, status_lookup_token: token });
+  } catch (error) {
+    return sendError(res, error, "Contributor application restore service is temporarily unavailable.");
+  }
+});
+
+// Opaque token lookup for status restoration after ordinary refresh.
+router.post("/api/contributor/application/lookup", statusLimiter, async (req, res) => {
+  try {
+    const input = requestBody(req);
+    const token = String(input.status_lookup_token ?? "").trim();
+    if (!/^[0-9a-f]{64}$/.test(token)) throw httpError(400, "Application status token is invalid.");
+    const tokenHash = crypto.createHash("sha256").update(token, "utf8").digest("hex");
+    const data = await callRpc("gateway_get_contributor_application_status", {
+      p_status_lookup_token_hash: tokenHash
+    });
+    if (data?.success !== true || !data?.application) {
+      return res.status(404).json({ success: false, network: MAINNET, error: data?.message || "Application status could not be restored." });
+    }
+    return res.status(200).json({ success: true, network: MAINNET, data });
+  } catch (error) {
+    return sendError(res, error, "Contributor application status service is temporarily unavailable.");
+  }
+});
+
+// The authenticated legacy status endpoint remains available for older flows.
 router.get("/api/contributor/application/status", statusLimiter, async (req, res) => {
   try {
     const identity = await verifyPiIdentity(req);
@@ -207,11 +268,7 @@ router.use(async (req, res, next) => {
       p_wallet_address: identity.wallet_address
     });
     if (data?.success !== true) {
-      return res.status(403).json({
-        success: false,
-        network: MAINNET,
-        error: data?.message || "Contributor invitation identity binding failed."
-      });
+      return res.status(403).json({ success: false, network: MAINNET, error: data?.message || "Contributor invitation identity binding failed." });
     }
     return next();
   } catch (error) {
