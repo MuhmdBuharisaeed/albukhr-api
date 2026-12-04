@@ -1,0 +1,74 @@
+-- ALBUKHR Mainnet: restore status for Form One applications submitted before
+-- opaque browser status tokens were introduced. Returns no applicant PII.
+-- Applied to Mainnet project ribpntyqdleytsyktdfb on 2026-12-04.
+BEGIN;
+
+CREATE OR REPLACE FUNCTION albukhr_security.gateway_restore_contributor_application_status(
+  p_contact_email text,
+  p_pi_wallet_address text,
+  p_status_lookup_token_hash text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog','albukhr_security','public','auth'
+AS $function$
+DECLARE
+  v_email text := lower(trim(coalesce(p_contact_email,'')));
+  v_wallet text := upper(trim(coalesce(p_pi_wallet_address,'')));
+  v_app albukhr_security.contributor_applications%rowtype;
+BEGIN
+  IF coalesce(auth.role(),'') <> 'service_role' THEN
+    RETURN jsonb_build_object('success',false,'message','Server authorization required.');
+  END IF;
+  IF v_email !~ '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$'
+     OR v_wallet !~ '^G[A-Z2-7]{55}$'
+     OR p_status_lookup_token_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object('success',false,'message','The contact details or status token are invalid.');
+  END IF;
+
+  SELECT * INTO v_app
+  FROM albukhr_security.contributor_applications
+  WHERE network='mainnet'
+    AND lower(trim(contact_email))=v_email
+    AND upper(trim(pi_wallet_address))=v_wallet
+  ORDER BY created_at DESC,id DESC
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('success',false,'message','No application matched this contact email and Pi Mainnet wallet.');
+  END IF;
+
+  UPDATE albukhr_security.contributor_applications
+  SET status_lookup_token_hash=p_status_lookup_token_hash
+  WHERE id=v_app.id AND network='mainnet';
+
+  RETURN jsonb_build_object(
+    'success',true,'network','mainnet',
+    'application',jsonb_build_object(
+      'application_ref',v_app.application_ref,
+      'status',v_app.status,
+      'applicant_status_message',v_app.applicant_status_message,
+      'submitted_at',v_app.created_at,
+      'updated_at',v_app.updated_at
+    )
+  );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION albukhr_security.gateway_restore_contributor_application_status(text,text,text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION albukhr_security.gateway_restore_contributor_application_status(text,text,text)
+  TO service_role;
+
+DO $verify$
+BEGIN
+  IF NOT has_function_privilege('service_role','albukhr_security.gateway_restore_contributor_application_status(text,text,text)','EXECUTE')
+     OR has_function_privilege('anon','albukhr_security.gateway_restore_contributor_application_status(text,text,text)','EXECUTE')
+     OR has_function_privilege('authenticated','albukhr_security.gateway_restore_contributor_application_status(text,text,text)','EXECUTE') THEN
+    RAISE EXCEPTION 'Legacy status restore RPC permissions are not correctly restricted.';
+  END IF;
+END;
+$verify$;
+
+COMMIT;
