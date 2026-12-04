@@ -1,9 +1,12 @@
-
 "use strict";
 
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 const { mountDappProjectPathway } = require("./dapp-service-project-pathway");
+const {
+  snapshotDappServicePiPayment: snap,
+  verifyDappServicePiPayment: verify
+} = require("./dapp-service-pi-payment-verifier");
 
 const MAIN = "https://ribpntyqdleytsyktdfb.supabase.co";
 const PI = "https://api.minepi.com/v2";
@@ -94,23 +97,6 @@ const statusOf = e =>
     "23514": 400,
     "23505": 409
   }[String(e?.code)] || 503);
-
-const snap = p => ({
-  identifier: clean(p?.identifier, 180),
-  amount: Number(p?.amount),
-  memo: clean(p?.memo, 500),
-  metadata: obj(p?.metadata),
-  from_uid: clean(p?.from_uid, 180) || null,
-  network: clean(p?.network, 80) || null,
-  status: obj(p?.status),
-  transaction: p?.transaction
-    ? {
-        txid: clean(p.transaction.txid, 160) || null,
-        verified: p.transaction.verified === true,
-        link: clean(p.transaction._link, 500) || null
-      }
-    : null
-});
 
 function createDappServiceV2GatewayRouter(options = {}) {
   const c =
@@ -330,62 +316,6 @@ function createDappServiceV2GatewayRouter(options = {}) {
       request: a.data,
       quote: b.data
     };
-  }
-
-  /*
-   * Hardened Pi payment verification.
-   * Require a finite positive amount, exact authenticated sender UID,
-   * correct service/network/request/quote metadata and quote version.
-   */
-  function verify(p, id, u, req, q) {
-    const m = obj(p?.metadata);
-
-    const paymentAmount = Number(p?.amount);
-    const quoteAmount = Number(q?.total_amount);
-    const quoteVersion = Number(q?.version_number);
-    const metadataVersion = Number(m.quote_version);
-
-    const validAmounts =
-      Number.isFinite(paymentAmount) &&
-      paymentAmount > 0 &&
-      Number.isFinite(quoteAmount) &&
-      quoteAmount > 0 &&
-      Math.abs(paymentAmount - quoteAmount) < 0.00000005;
-
-    const validQuoteVersion =
-      Number.isFinite(metadataVersion) &&
-      Number.isFinite(quoteVersion) &&
-      metadataVersion === quoteVersion;
-
-    const validSender =
-      typeof p?.from_uid === "string" &&
-      p.from_uid.trim().length > 0 &&
-      p.from_uid === u.uid;
-
-    const validNetwork =
-      !p?.network ||
-      ["pi network", "mainnet"].includes(
-        String(p.network).trim().toLowerCase()
-      );
-
-    if (
-      String(p?.identifier) !== id ||
-      !validAmounts ||
-      m.service !== "albukhr_dapp_service_v1" ||
-      m.network !== "mainnet" ||
-      String(m.request_id) !== req.id ||
-      String(m.quote_id) !== q.id ||
-      !validQuoteVersion ||
-      String(m.applicant_pi_uid) !== u.uid ||
-      !validSender ||
-      !validNetwork
-    ) {
-      throw Error(
-        "Pi payment does not match authenticated applicant, amount, network and accepted quote."
-      );
-    }
-
-    return snap(p);
   }
 
   r.get("/health", async (_q, s) => {
@@ -646,6 +576,10 @@ function createDappServiceV2GatewayRouter(options = {}) {
         approved = await pi("/payments/" + encodeURIComponent(id));
       }
 
+      // Revalidate Pi's response after approval; do not trust the mutation response
+      // merely because the preceding GET was valid.
+      const approvedSnapshot = verify(approved, id, u, request, quote);
+
       if (approved.status?.developer_approved !== true) {
         return fail(s, 503, "Pi server approval not yet confirmed.");
       }
@@ -653,7 +587,7 @@ function createDappServiceV2GatewayRouter(options = {}) {
       const rec = await db.rpc("dapp_service_record_pi_approval", {
         p_payment_id: id,
         p_applicant_pi_uid: u.uid,
-        p_pi_payment_snapshot: snap(approved)
+        p_pi_payment_snapshot: approvedSnapshot
       });
 
       if (rec.error) {
@@ -670,7 +604,7 @@ function createDappServiceV2GatewayRouter(options = {}) {
     } catch (e) {
       return fail(
         s,
-        e.status === 404 ? 404 : e.status === 409 ? 409 : 503,
+        e.status === 404 ? 404 : e.status === 409 ? 409 : e.status === 403 ? 403 : e.status === 502 ? 502 : 503,
         "Pi approval could not be verified; retry callback."
       );
     }
@@ -754,8 +688,13 @@ function createDappServiceV2GatewayRouter(options = {}) {
         p = await pi("/payments/" + encodeURIComponent(id));
       }
 
+      // The post-completion DTO is revalidated in full, including U2A direction,
+      // Mainnet, authenticated user, cancellation flags and transaction evidence.
+      const completedSnapshot = verify(p, id, u, request, quote);
+
       if (
         !(
+          p.status?.developer_approved === true &&
           p.status?.developer_completed === true &&
           p.status?.transaction_verified === true &&
           p.transaction?.verified === true &&
@@ -775,7 +714,7 @@ function createDappServiceV2GatewayRouter(options = {}) {
         p_txid: txid,
         p_transaction_verified: true,
         p_developer_completed: true,
-        p_pi_payment_snapshot: snap(p)
+        p_pi_payment_snapshot: completedSnapshot
       });
 
       if (done.error) {
@@ -791,10 +730,10 @@ function createDappServiceV2GatewayRouter(options = {}) {
         txid,
         result: done.data
       });
-    } catch (_) {
+    } catch (e) {
       return fail(
         s,
-        503,
+        e.status === 404 ? 404 : e.status === 409 ? 409 : e.status === 403 ? 403 : e.status === 502 ? 502 : 503,
         "Pi completion could not be verified; payment is not confirmed."
       );
     }
