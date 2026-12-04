@@ -8,12 +8,13 @@ const { supabase } = require("./supabase-client");
 
 const router = express.Router();
 const MAINNET = "mainnet";
-const PRIVACY_VERSION = "contributor_application_privacy_v1";
+const PRIVACY_VERSION = "contributor_application_privacy_v2";
 const ALLOWED_AREAS = new Set([
   "technology", "security", "business", "research", "design",
   "finance", "operations", "community", "agriculture", "legal"
 ]);
 const WALLET_ADDRESS_PATTERN = /^G[A-Z2-7]{55}$/;
+const E164_PHONE_PATTERN = /^\+[1-9]\d{7,14}$/;
 
 const submitLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -57,6 +58,14 @@ function normalizeWalletAddress(value) {
     throw httpError(400, "Enter a valid 56-character Pi Mainnet public wallet address beginning with G.");
   }
   return address;
+}
+function normalizePhoneNumber(value) {
+  // Permit common visual separators on input, but persist a canonical E.164 value.
+  const phone = String(value ?? "").trim().replace(/[\s().-]/g, "");
+  if (!E164_PHONE_PATTERN.test(phone)) {
+    throw httpError(400, "Enter a phone number in international E.164 format, e.g. +2348012345678.");
+  }
+  return phone;
 }
 function requireBearer(req) {
   const authorization = String(req.headers.authorization || "").trim();
@@ -106,17 +115,21 @@ function sendError(res, error, genericMessage) {
 }
 
 // Pi authentication is intentionally deferred until the applicant opens a
-// one-time invitation in Pi Browser. This public Form One endpoint collects
-// an applicant-supplied wallet address; an Admin must verify migration before
-// approving or issuing an invitation. Service-role writes remain server-only.
+// one-time invitation in Pi Browser. Form One collects the public wallet and
+// complete contact/location profile; Admin independently verifies migration.
 router.post("/api/contributor/applications", submitLimiter, async (req, res) => {
   try {
     const input = requestBody(req);
     const fullName = requiredText(input.full_name, "Full name", 2, 120);
     const email = requiredText(input.contact_email, "Contact email", 5, 254).toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw httpError(400, "Enter a valid contact email address.");
+    const phoneNumber = normalizePhoneNumber(input.phone_number);
     const walletAddress = normalizeWalletAddress(input.pi_wallet_address);
     const country = requiredText(input.country, "Country", 2, 100);
+    const stateRegion = requiredText(input.state_region, "State / Province / Region", 2, 120);
+    const localGovernmentDistrict = requiredText(input.local_government_district, "Local Government / District", 2, 120);
+    const cityTown = requiredText(input.city_town, "City / Town", 2, 120);
+    const areaNeighborhood = requiredText(input.area_neighborhood, "Area / Neighborhood", 2, 160);
     const occupation = requiredText(input.occupation, "Occupation", 2, 120);
     const primaryExpertise = requiredText(input.primary_expertise, "Primary expertise", 2, 120);
     const experience = requiredText(input.experience_summary, "Relevant experience", 50, 2000);
@@ -127,11 +140,19 @@ router.post("/api/contributor/applications", submitLimiter, async (req, res) => 
       throw httpError(400, "The current application privacy notice must be accepted.");
     }
 
+    // This exact 16-argument signature is the new Mainnet RPC. The old
+    // 11-argument database function remains temporarily for already-deployed
+    // clients during rollout; this gateway never calls the legacy signature.
     const data = await callRpc("gateway_submit_contributor_preapplication", {
       p_full_name: fullName,
       p_contact_email: email,
+      p_phone_number: phoneNumber,
       p_pi_wallet_address: walletAddress,
       p_country: country,
+      p_state_region: stateRegion,
+      p_local_government_district: localGovernmentDistrict,
+      p_city_town: cityTown,
+      p_area_neighborhood: areaNeighborhood,
       p_occupation: occupation,
       p_primary_expertise: primaryExpertise,
       p_experience_summary: experience,
@@ -166,9 +187,8 @@ router.get("/api/contributor/application/status", statusLimiter, async (req, res
   }
 });
 
-// Keep the old email-bound invitation path for the Maitagogo-compatible flow,
-// and also bind new application invitations to the verified wallet address.
-// This guard runs before the established onboarding handlers in the API.
+// Keep the email-bound legacy invitation path and bind new application
+// invitations to the Pi-authenticated wallet. This guard is unchanged in scope.
 router.use(async (req, res, next) => {
   const protectedPaths = new Set([
     "/api/contributor/bootstrap",
