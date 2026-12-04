@@ -1,0 +1,298 @@
+BEGIN;
+
+-- ALBUKHR MAINNET ONLY
+-- Adds a required contact/location profile for new Contributor Form One submissions.
+-- Existing applications keep NULL for the new fields; no invented backfill is performed.
+
+ALTER TABLE albukhr_security.contributor_applications
+  ADD COLUMN IF NOT EXISTS phone_number text,
+  ADD COLUMN IF NOT EXISTS state_region text,
+  ADD COLUMN IF NOT EXISTS local_government_district text,
+  ADD COLUMN IF NOT EXISTS city_town text,
+  ADD COLUMN IF NOT EXISTS area_neighborhood text;
+
+COMMENT ON COLUMN albukhr_security.contributor_applications.phone_number IS
+  'Applicant contact phone in E.164 format, including country calling code. NULL is retained only for legacy applications.';
+COMMENT ON COLUMN albukhr_security.contributor_applications.state_region IS
+  'Applicant residential state, province, or region. NULL is retained only for legacy applications.';
+COMMENT ON COLUMN albukhr_security.contributor_applications.local_government_district IS
+  'Applicant residential local government area, district, county, or equivalent. NULL is retained only for legacy applications.';
+COMMENT ON COLUMN albukhr_security.contributor_applications.city_town IS
+  'Applicant residential city or town. NULL is retained only for legacy applications.';
+COMMENT ON COLUMN albukhr_security.contributor_applications.area_neighborhood IS
+  'Applicant residential area, neighbourhood, or locality. NULL is retained only for legacy applications.';
+
+DO $constraints$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='albukhr_security.contributor_applications'::regclass
+      AND conname='contributor_applications_phone_e164_check'
+  ) THEN
+    ALTER TABLE albukhr_security.contributor_applications
+      ADD CONSTRAINT contributor_applications_phone_e164_check
+      CHECK (phone_number IS NULL OR phone_number ~ '^\+[1-9][0-9]{7,14}$') NOT VALID;
+  END IF;
+END;
+$constraints$;
+
+-- A new 16-argument RPC is added beside the existing 11-argument version.
+-- This preserves already-deployed clients during rollout; the updated API calls
+-- only the new signature. No browser role receives permission to call either RPC.
+CREATE OR REPLACE FUNCTION albukhr_security.gateway_submit_contributor_preapplication(
+  p_full_name text,
+  p_contact_email text,
+  p_phone_number text,
+  p_pi_wallet_address text,
+  p_country text,
+  p_state_region text,
+  p_local_government_district text,
+  p_city_town text,
+  p_area_neighborhood text,
+  p_occupation text,
+  p_primary_expertise text,
+  p_experience_summary text,
+  p_contribution_areas jsonb,
+  p_contribution_statement text,
+  p_privacy_version text,
+  p_privacy_consent boolean
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog','albukhr_security','public','auth','extensions'
+AS $function$
+DECLARE
+  v_full_name text := trim(coalesce(p_full_name,''));
+  v_email text := lower(trim(coalesce(p_contact_email,'')));
+  v_phone text := trim(coalesce(p_phone_number,''));
+  v_wallet text := upper(trim(coalesce(p_pi_wallet_address,'')));
+  v_country text := trim(coalesce(p_country,''));
+  v_state text := trim(coalesce(p_state_region,''));
+  v_district text := trim(coalesce(p_local_government_district,''));
+  v_city text := trim(coalesce(p_city_town,''));
+  v_area text := trim(coalesce(p_area_neighborhood,''));
+  v_occupation text := trim(coalesce(p_occupation,''));
+  v_expertise text := trim(coalesce(p_primary_expertise,''));
+  v_experience text := trim(coalesce(p_experience_summary,''));
+  v_statement text := trim(coalesce(p_contribution_statement,''));
+  v_app albukhr_security.contributor_applications%rowtype;
+  v_area_count integer;
+BEGIN
+  IF coalesce(auth.role(),'') <> 'service_role' THEN
+    RETURN jsonb_build_object('success',false,'message','Server authorization required.');
+  END IF;
+
+  IF length(v_full_name) NOT BETWEEN 2 AND 120
+     OR length(v_email) NOT BETWEEN 5 AND 254
+     OR v_email !~ '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$'
+     OR v_phone !~ '^\+[1-9][0-9]{7,14}$'
+     OR v_wallet !~ '^G[A-Z2-7]{55}$'
+     OR length(v_country) NOT BETWEEN 2 AND 100
+     OR length(v_state) NOT BETWEEN 2 AND 120
+     OR length(v_district) NOT BETWEEN 2 AND 120
+     OR length(v_city) NOT BETWEEN 2 AND 120
+     OR length(v_area) NOT BETWEEN 2 AND 160
+     OR length(v_occupation) NOT BETWEEN 2 AND 120
+     OR length(v_expertise) NOT BETWEEN 2 AND 120
+     OR length(v_experience) NOT BETWEEN 50 AND 2000
+     OR length(v_statement) NOT BETWEEN 50 AND 2000 THEN
+    RETURN jsonb_build_object('success',false,'message','One or more application fields are invalid.');
+  END IF;
+
+  IF coalesce(p_privacy_consent,false) IS NOT TRUE
+     OR nullif(trim(coalesce(p_privacy_version,'')),'') IS NULL
+     OR length(trim(p_privacy_version)) > 64 THEN
+    RETURN jsonb_build_object('success',false,'message','Current application privacy consent is required.');
+  END IF;
+
+  IF jsonb_typeof(p_contribution_areas) IS DISTINCT FROM 'array' THEN
+    RETURN jsonb_build_object('success',false,'message','Contribution areas must be an array.');
+  END IF;
+  v_area_count := jsonb_array_length(p_contribution_areas);
+  IF v_area_count < 1 OR v_area_count > 5 THEN
+    RETURN jsonb_build_object('success',false,'message','Select between 1 and 5 contribution areas.');
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_contribution_areas) AS area
+    WHERE jsonb_typeof(area) IS DISTINCT FROM 'string'
+       OR area #>> '{}' NOT IN ('technology','security','business','research','design','finance','operations','community','agriculture','legal')
+  ) THEN
+    RETURN jsonb_build_object('success',false,'message','One or more contribution areas are invalid.');
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM albukhr_security.contributor_applications a
+    WHERE a.network='mainnet'
+      AND upper(a.pi_wallet_address)=v_wallet
+      AND a.status IN ('submitted','under_review','needs_information','approved','invite_issued','onboarded')
+  ) THEN
+    RETURN jsonb_build_object(
+      'success',false,
+      'code','duplicate_application',
+      'message','An active Contributor application already exists for this Pi wallet address.'
+    );
+  END IF;
+
+  INSERT INTO albukhr_security.contributor_applications (
+    network,applicant_albukhr_user_id,applicant_pi_uid,applicant_pi_username_snapshot,
+    pi_wallet_address,wallet_migration_status,
+    full_name,contact_email,phone_number,country,state_region,
+    local_government_district,city_town,area_neighborhood,
+    occupation,primary_expertise,experience_summary,contribution_areas,
+    contribution_statement,privacy_version,privacy_consent,privacy_consent_at,
+    status,applicant_status_message,created_at,updated_at
+  ) VALUES (
+    'mainnet',NULL,NULL,NULL,v_wallet,'pending',
+    v_full_name,v_email,v_phone,v_country,v_state,v_district,v_city,v_area,
+    v_occupation,v_expertise,v_experience,p_contribution_areas,
+    v_statement,trim(p_privacy_version),true,now(),'submitted',
+    'Your application has been received. ALBUKHR will review your information and Pi Mainnet wallet migration status before deciding whether to issue an invitation.',
+    now(),now()
+  )
+  RETURNING * INTO v_app;
+
+  INSERT INTO albukhr_security.contributor_application_events (
+    application_id,network,actor_type,actor_user_id,actor_pi_uid,
+    event_type,previous_status,new_status,details
+  ) VALUES (
+    v_app.id,'mainnet','applicant',NULL,NULL,'preapplication_submitted',NULL,'submitted',
+    jsonb_build_object(
+      'privacy_version',v_app.privacy_version,
+      'pi_wallet_address_submitted',true,
+      'wallet_migration_status','pending',
+      'pi_authentication_at_submission',false,
+      'contact_profile_complete',true
+    )
+  );
+
+  RETURN jsonb_build_object(
+    'success',true,
+    'network','mainnet',
+    'application',jsonb_build_object(
+      'application_id',v_app.id,
+      'application_ref',v_app.application_ref,
+      'status',v_app.status,
+      'wallet_migration_status',v_app.wallet_migration_status,
+      'applicant_status_message',v_app.applicant_status_message,
+      'submitted_at',v_app.created_at
+    )
+  );
+EXCEPTION WHEN unique_violation THEN
+  RETURN jsonb_build_object(
+    'success',false,
+    'code','duplicate_application',
+    'message','An active Contributor application already exists for this Pi wallet address.'
+  );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION albukhr_security.gateway_submit_contributor_preapplication(
+  text,text,text,text,text,text,text,text,text,text,text,text,jsonb,text,text,boolean
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION albukhr_security.gateway_submit_contributor_preapplication(
+  text,text,text,text,text,text,text,text,text,text,text,text,jsonb,text,text,boolean
+) TO service_role;
+
+-- Admin queue adds the contact/location profile while retaining AAL2 Super Admin checks.
+CREATE OR REPLACE FUNCTION albukhr_security.list_contributor_applications()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO 'pg_catalog','albukhr_security','public','auth'
+AS $function$
+DECLARE
+  v_actor uuid := auth.uid();
+  v_records jsonb;
+BEGIN
+  IF v_actor IS NULL OR coalesce(auth.jwt()->>'aal','') <> 'aal2'
+     OR NOT albukhr_security.is_super_admin(v_actor) THEN
+    RAISE EXCEPTION 'Active Mainnet Super Admin with AAL2 is required.';
+  END IF;
+
+  SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'id',a.id,
+    'application_ref',a.application_ref,
+    'network',a.network,
+    'applicant_pi_uid',a.applicant_pi_uid,
+    'pi_username',a.applicant_pi_username_snapshot,
+    'full_name',a.full_name,
+    'contact_email',a.contact_email,
+    'email_verified',a.email_verified_at IS NOT NULL,
+    'phone_number',a.phone_number,
+    'pi_wallet_address',a.pi_wallet_address,
+    'wallet_migration_status',a.wallet_migration_status,
+    'wallet_migration_verified_at',a.wallet_migration_verified_at,
+    'wallet_migration_evidence_reference',a.wallet_migration_evidence_reference,
+    'wallet_migration_notes',a.wallet_migration_notes,
+    'country',a.country,
+    'state_region',a.state_region,
+    'local_government_district',a.local_government_district,
+    'city_town',a.city_town,
+    'area_neighborhood',a.area_neighborhood,
+    'occupation',a.occupation,
+    'primary_expertise',a.primary_expertise,
+    'experience_summary',a.experience_summary,
+    'contribution_areas',a.contribution_areas,
+    'contribution_statement',a.contribution_statement,
+    'privacy_version',a.privacy_version,
+    'status',a.status,
+    'applicant_status_message',a.applicant_status_message,
+    'admin_notes',a.admin_notes,
+    'reviewed_by',a.reviewed_by,
+    'reviewed_at',a.reviewed_at,
+    'created_at',a.created_at,
+    'updated_at',a.updated_at,
+    'has_active_invitation',EXISTS(
+      SELECT 1 FROM albukhr_security.contributor_invitations i
+      WHERE i.application_id=a.id
+        AND i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>now()
+    ),
+    'active_invitation_id',(
+      SELECT i.id FROM albukhr_security.contributor_invitations i
+      WHERE i.application_id=a.id
+        AND i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>now()
+      ORDER BY i.created_at DESC LIMIT 1
+    )
+  ) ORDER BY a.created_at DESC),'[]'::jsonb)
+  INTO v_records
+  FROM albukhr_security.contributor_applications a
+  WHERE a.network='mainnet';
+
+  RETURN jsonb_build_object(
+    'success',true,'authorized',true,'network','mainnet','records',v_records
+  );
+END;
+$function$;
+
+DO $verification$
+BEGIN
+  IF NOT has_function_privilege(
+    'service_role',
+    'albukhr_security.gateway_submit_contributor_preapplication(text,text,text,text,text,text,text,text,text,text,text,text,jsonb,text,text,boolean)',
+    'EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'Service role cannot execute the updated Contributor submission RPC.';
+  END IF;
+  IF has_function_privilege(
+    'anon',
+    'albukhr_security.gateway_submit_contributor_preapplication(text,text,text,text,text,text,text,text,text,text,text,text,jsonb,text,text,boolean)',
+    'EXECUTE'
+  ) OR has_function_privilege(
+    'authenticated',
+    'albukhr_security.gateway_submit_contributor_preapplication(text,text,text,text,text,text,text,text,text,text,text,text,jsonb,text,text,boolean)',
+    'EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'Browser roles must not execute the Contributor submission RPC directly.';
+  END IF;
+  IF to_regprocedure('albukhr_security.gateway_submit_contributor_preapplication(text,text,text,text,text,text,text,text,text,text,text,text,jsonb,text,text,boolean)') IS NULL THEN
+    RAISE EXCEPTION 'Updated Contributor submission RPC was not installed.';
+  END IF;
+  IF to_regprocedure('albukhr_security.gateway_submit_contributor_preapplication(text,text,text,text,text,text,text,jsonb,text,text,boolean)') IS NULL THEN
+    RAISE EXCEPTION 'Legacy RPC compatibility function unexpectedly disappeared.';
+  END IF;
+END;
+$verification$;
+
+COMMIT;
