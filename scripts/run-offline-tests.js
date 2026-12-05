@@ -28,6 +28,7 @@ const TEST_FILES = [
   "tests/a2u-runtime-gate.test.js",
   "tests/a2u-source-gate.test.js",
   "tests/a2u-uncertain-outcome.test.js",
+  "tests/a2u-reconciliation-queue-projection.test.js",
   "tests/admin-session-policy.test.js",
   "tests/current-schema-admin-contract.test.js",
   "tests/contributor-preinvite-gateway.test.js",
