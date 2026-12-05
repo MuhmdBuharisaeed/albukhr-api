@@ -14,6 +14,7 @@ const TEST_FILES = [
   "test/wallet-balance-service.test.js",
   "test/staking-policy-acceptance-core.test.js",
   "test/staking-duration-catalogue.test.js",
+  "test/global-receiving-wallet-registry.test.js",
   "test/global-receiving-wallet-payment.test.js",
   "test/global-receiving-wallet-gateway-contract.test.js",
   "test/core-liquidity-readiness.test.js",
@@ -28,6 +29,8 @@ const TEST_FILES = [
   "tests/a2u-uncertain-outcome.test.js",
   "tests/admin-session-policy.test.js",
   "tests/current-schema-admin-contract.test.js",
+  "tests/contributor-preinvite-gateway.test.js",
+  "tests/e4313-migration-static.test.cjs",
   "tests/full-gateway-regression.test.js",
   "tests/legacy-route-patch.test.js",
   "tests/mainnet-identity-gateway.test.js",
@@ -45,7 +48,7 @@ if (missing.length) {
 }
 
 console.log(`[tests] Running ${TEST_FILES.length} API-local/offline test files.`);
-console.log("[tests] Cross-repository assertions will be marked SKIP unless their exact companion roots are configured.");
+console.log("[tests] Cross-repository tests that require website/admin/supabase companion roots are intentionally excluded from this API-only run.");
 
 const result = spawnSync(process.execPath, ["--test", ...TEST_FILES], {
   cwd: ROOT,
