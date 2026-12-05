@@ -3,12 +3,16 @@ services:
     name: albukhr-api
     runtime: node
 
-    buildCommand: npm install && npm run check
+    buildCommand: npm ci --no-audit --no-fund && npm run check
     startCommand: npm start
 
-    healthCheckPath: /health
+    # Use the lightweight process-liveness route. /health performs deep
+    # Mainnet database and financial-readiness checks and can correctly
+    # return 503 while financial infrastructure remains intentionally gated.
+    healthCheckPath: /
 
-    autoDeployTrigger: commit
+    # Render must wait for GitHub Actions checks before deploying Mainnet code.
+    autoDeployTrigger: checksPass
 
     envVars:
       # =====================================================
