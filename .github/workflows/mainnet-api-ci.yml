@@ -1,0 +1,60 @@
+
+name: ALBUKHR API Mainnet CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - ALBUKHR API Lockfile Bootstrap
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: albukhr-api-mainnet-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mainnet-api-offline-checks:
+    name: Mainnet API offline checks
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/main' || github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Require committed npm lockfile
+        shell: bash
+        run: |
+          if [[ ! -s package-lock.json ]]; then
+            echo "::error::package-lock.json is missing. The lockfile bootstrap workflow must complete before deployment can pass CI."
+            exit 1
+          fi
+
+      - name: Install exact locked dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Validate JavaScript syntax
+        run: npm run check
+
+      - name: Run API-local offline regression tests
+        run: npm run test:offline
