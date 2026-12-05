@@ -66,9 +66,9 @@ BEGIN
       'public.albukhr_external_project_owner_id'
     ) > 0;
 
-  IF v_caller_count <> 17 OR v_unsafe_caller_count > 0 THEN
+  IF v_caller_count <> 18 OR v_unsafe_caller_count > 0 THEN
     RAISE EXCEPTION
-      'Owner resolver caller preflight failed. Expected 17 callers; found %, unsafe caller count: %.',
+      'Owner resolver caller preflight failed. Expected 18 callers; found %, unsafe caller count: %.',
       v_caller_count, v_unsafe_caller_count;
   END IF;
 
