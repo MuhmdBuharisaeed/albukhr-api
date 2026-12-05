@@ -22,6 +22,7 @@ const TEST_FILES = [
   "test/dapp-service-pi-payment-verifier.test.js",
   "test/dapp-service-v2-gateway-contract.test.js",
   "test/dapp-service-v2-gateway-integration.test.js",
+  "test/external-owner-identity-helper-acl.test.js",
   "tests/a2u-reconciliation-inspector.test.js",
   "tests/a2u-reconciliation-router-transform.test.js",
   "tests/a2u-runtime-gate.test.js",
