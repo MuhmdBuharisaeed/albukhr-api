@@ -194,7 +194,11 @@ test("Core liquidity settlement does not auto-activate an approved project", () 
 test("in-flight Core Liquidity bindings remain valid across receiver rotation", () => {
   const rotationCompat = fs.readFileSync(path.join(root, "migrations/mainnet_core_liquidity_binding_rotation_compat_v1.sql"), "utf8");
   const liquidity = fs.readFileSync(path.join(root, "src/core-liquidity-gateway.js"), "utf8");
-  assert.match(rotationCompat, /Preserve immutable payment bindings across global receiving-wallet rotations/);
+  // Assert the actual applied migration logic: it removes only the comparison
+  // against the current treasury wallet, so the immutable bound wallet remains
+  // authoritative for an already-approved in-flight payment.
+  assert.match(rotationCompat, /v_old text := \$old\$[\s\S]*v_treasury\.treasury_wallet[\s\S]*v_binding\.wallet_address/);
+  assert.match(rotationCompat, /v_definition := pg_catalog\.replace\(v_definition, v_old, ''\)/);
   assert.match(liquidity, /binding\.walletAddress/);
   assert.doesNotMatch(liquidity, /Treasury no longer matches this payment's immutable receiving-wallet binding/);
 });
