@@ -41,9 +41,11 @@ test("A2U SDK and payout code remain behind the source-level Mainnet gate", () =
 });
 
 test("A2U worker checks its disabled gate before payout queue processing", () => {
-  assert.match(cron, /if \(!a2uEnabled\(\)\)/);
+  const gateIndex = cron.indexOf("if (!a2uEnabled())");
+  const workerCallIndex = cron.indexOf("await processApprovedWithdrawals(");
+  assert.ok(gateIndex >= 0, "the disabled source-level gate must exist");
+  assert.ok(workerCallIndex > gateIndex, "the payout queue processor must only be called after the disabled gate");
   assert.match(cron, /no queue read or payout attempted/i);
-  assert.ok(cron.indexOf("if (!a2uEnabled())") < cron.indexOf("processApprovedWithdrawals"));
 });
 
 test("A2U SQL candidate contract is checked only when the external SQL directory is configured", {
