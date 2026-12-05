@@ -1,0 +1,69 @@
+
+name: ALBUKHR API Lockfile Bootstrap
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: albukhr-api-lockfile-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  create-lockfile:
+    name: Create npm lockfile when missing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: true
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate package-lock.json when absent
+        id: lockfile
+        shell: bash
+        run: |
+          if [[ -s package-lock.json ]]; then
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            echo "[lockfile] package-lock.json already exists; no change is required."
+            exit 0
+          fi
+
+          echo "[lockfile] package-lock.json is missing; generating it from package.json."
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+
+          if [[ ! -s package-lock.json ]]; then
+            echo "::error::npm did not generate package-lock.json."
+            exit 1
+          fi
+
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit the generated lockfile to main
+        if: steps.lockfile.outputs.created == 'true'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package-lock.json
+
+          if git diff --cached --quiet; then
+            echo "[lockfile] No lockfile changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: bootstrap npm lockfile"
+          git push origin HEAD:main
