@@ -85,12 +85,10 @@ test("public Form One submits full phone and location profile without Pi bearer 
   assert.equal(res.statusCode, 201);
   assert.equal(res.body.success, true);
   assert.equal(db.calls.length, 1);
-  assert.equal(db.calls[0].fn, "gateway_submit_contributor_preapplication");
-  assert.equal(db.calls[0].params.p_phone_number, validPayload.phone_number);
-  assert.equal(db.calls[0].params.p_state_region, validPayload.state_region);
-  assert.equal(db.calls[0].params.p_local_government_district, validPayload.local_government_district);
-  assert.equal(db.calls[0].params.p_city_town, validPayload.city_town);
-  assert.equal(db.calls[0].params.p_area_neighborhood, validPayload.area_neighborhood);
+  assert.equal(db.calls[0].fn, "gateway_submit_contributor_preapplication_with_status_token");
+  assert.deepEqual(db.calls[0].params.p_application, validPayload);
+  assert.match(db.calls[0].params.p_status_lookup_token_hash, /^[0-9a-f]{64}$/);
+  assert.match(res.body.status_lookup_token, /^[0-9a-f]{64}$/);
   assert.equal(pi.calls.length, 0, "Pi identity lookup must not run at Form One submission.");
 });
 
