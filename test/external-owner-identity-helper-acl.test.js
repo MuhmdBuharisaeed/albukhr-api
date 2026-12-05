@@ -26,7 +26,7 @@ test("owner identity resolver ACL migration revokes only authenticated direct EX
 test("migration fails closed unless existing callers remain owner-controlled SECURITY DEFINER functions", () => {
   assert.match(migration, /v_owner_name\s*<>\s*'postgres'/i);
   assert.match(migration, /v_security_definer\s+IS\s+DISTINCT\s+FROM\s+true/i);
-  assert.match(migration, /v_caller_count\s*<>\s*17\s+OR\s+v_unsafe_caller_count\s*>\s*0/i);
+  assert.match(migration, /v_caller_count\s*<>\s*18\s+OR\s+v_unsafe_caller_count\s*>\s*0/i);
   assert.match(migration, /p\.prosecdef\s+IS\s+DISTINCT\s+FROM\s+true/i);
   assert.match(migration, /p\.proowner\s*<>\s*v_owner/i);
   assert.match(migration, /has_function_privilege\s*\(\s*'authenticated'/i);
