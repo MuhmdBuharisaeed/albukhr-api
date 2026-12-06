@@ -39,7 +39,8 @@ const TEST_FILES = [
   "tests/pi-client-auth.test.js",
   "tests/verify_patch.test.js",
   "tests/withdrawal-balance-model.test.js",
-  "tests/withdrawal-history-contract.test.js"
+  "tests/withdrawal-history-contract.test.js",
+  "tests/mainnet-withdrawal-review-attempt-guard.test.cjs"
 ];
 
 const missing = TEST_FILES.filter((file) => !fs.existsSync(path.join(ROOT, file)));
