@@ -111,14 +111,20 @@ function assertIdentity(data, expected, fn) {
     if (normalize(data[field]) !== normalize(wanted)) throw fail("RPC_IDENTITY_MISMATCH", `${fn} response does not match ${field}.`);
   }
 }
-function normalizeResult(data, expected, states, fn, now) {
+function normalizeResult(data, expected, states, fn, now, options = {}) {
   assertObject(data, fn);
   assertIdentity(data, expected, fn);
   const admissionId = uuid(data.admission_id, "admission_id");
   const state = text(data.state, "state", 40).toLowerCase();
   if (!states.includes(state)) throw fail("INVALID_ADMISSION_STATE", `${fn} returned an invalid state.`);
+  const paymentId = data.payment_id == null ? null : text(data.payment_id, "payment_id", 200);
   const expires = Date.parse(String(data.expires_at || ""));
-  if (!Number.isFinite(expires) || expires <= now()) throw fail("ADMISSION_EXPIRED", `${fn} returned an expired reservation.`);
+  const exactExpiredBindingReplay = options.allowExpiredIdempotentBinding === true &&
+    state === "payment_bound" && data.idempotent === true &&
+    paymentId !== null && paymentId === options.expectedPaymentId;
+  if (!Number.isFinite(expires) || (expires <= now() && !exactExpiredBindingReplay)) {
+    throw fail("ADMISSION_EXPIRED", `${fn} returned an expired reservation.`);
+  }
   return Object.freeze({
     success: true, admissionId, state, network: MAINNET, assetCode: ASSET_CODE,
     projectId: expected.projectId, projectCode: expected.projectCode,
@@ -126,8 +132,8 @@ function normalizeResult(data, expected, states, fn, now) {
     durationDays: expected.durationDays, termVersionId: expected.termVersionId,
     acceptanceId: expected.acceptanceId, termHash: expected.termHash,
     policyRevision: expected.policyRevision, policyHash: expected.policyHash,
-    paymentId: data.payment_id == null ? null : text(data.payment_id, "payment_id", 200),
-    expiresAt: new Date(expires).toISOString(), idempotent: data.idempotent === true,
+    paymentId, expiresAt: new Date(expires).toISOString(), idempotent: data.idempotent === true,
+    requestId: expected.requestId || null,
   });
 }
 async function invoke(rpc, name, args) {
@@ -142,7 +148,9 @@ function createCoreStakeAdmissionService({ supabase, now = () => Date.now(), req
   const rpc = getRpc(supabase);
   async function reserve(input) {
     const common = normalizeCommon(input);
+    const sessionFingerprint = hash(input.sessionFingerprint, "session_fingerprint");
     const requestId = uuid(input.requestId || requestIdFactory(), "request_id");
+    const expected = { ...common, requestId };
     const data = await invoke(rpc, RPC.reserve, {
       p_project_id: common.projectId, p_project_code: common.projectCode,
       p_network: common.network, p_asset_code: common.assetCode,
@@ -150,9 +158,9 @@ function createCoreStakeAdmissionService({ supabase, now = () => Date.now(), req
       p_duration_days: common.durationDays, p_term_version_id: common.termVersionId,
       p_acceptance_id: common.acceptanceId, p_term_hash: common.termHash,
       p_policy_revision: common.policyRevision, p_policy_hash: common.policyHash,
-      p_request_id: requestId,
+      p_session_fingerprint: sessionFingerprint, p_request_id: requestId,
     });
-    return normalizeResult(data, common, ["reserved"], RPC.reserve, now);
+    return normalizeResult(data, expected, ["reserved"], RPC.reserve, now);
   }
   async function bindPayment(input) {
     const common = normalizeCommon(input);
@@ -169,7 +177,10 @@ function createCoreStakeAdmissionService({ supabase, now = () => Date.now(), req
       p_policy_revision: common.policyRevision, p_policy_hash: common.policyHash,
       p_request_id: requestId,
     });
-    const result = normalizeResult(data, common, ["payment_bound"], RPC.bind, now);
+    const result = normalizeResult(data, common, ["payment_bound"], RPC.bind, now, {
+      allowExpiredIdempotentBinding: true,
+      expectedPaymentId: paymentId,
+    });
     if (result.admissionId !== admissionId || result.paymentId !== paymentId) {
       throw fail("PAYMENT_BINDING_MISMATCH", "Admission is bound to a different intent or Pi payment.");
     }
@@ -231,8 +242,8 @@ function createCoreStakeAdmissionService({ supabase, now = () => Date.now(), req
 
 function buildCoreStakePaymentMetadata(base, admission) {
   if (!base || typeof base !== "object" || Array.isArray(base)) throw fail("INVALID_INPUT", "Payment metadata must be an object.");
-  if (!admission || admission.state !== "reserved" || !UUID.test(String(admission.admissionId || ""))) {
-    throw fail("INVALID_ADMISSION", "A valid reserved admission is required before Pi payment creation.");
+  if (!admission || !["reserved", "uncertain"].includes(admission.state) || !UUID.test(String(admission.admissionId || ""))) {
+    throw fail("INVALID_ADMISSION", "A valid reserved/uncertain admission is required before Pi payment creation.");
   }
   if (String(admission.network).toLowerCase() !== MAINNET || String(admission.assetCode).toUpperCase() !== ASSET_CODE) {
     throw fail("NETWORK_NOT_ALLOWED", "Only a Mainnet PI admission can be attached to a Core payment.");
@@ -247,6 +258,7 @@ function assertCoreStakePaymentMetadata(payment, expected) {
   const checks = [
     ["core_stake_admission_id", expected.admissionId], ["network", MAINNET],
     ["action", "core_investment"], ["project_code", expected.projectCode],
+    ["core_stake_admission_version", "v1"],
     ["term_version_id", expected.termVersionId], ["acceptance_id", expected.acceptanceId],
     ["term_hash", expected.termHash], ["policy_revision", expected.policyRevision],
     ["policy_hash", expected.policyHash],
@@ -254,7 +266,8 @@ function assertCoreStakePaymentMetadata(payment, expected) {
   for (const [field, value] of checks) {
     if (String(metadata[field] ?? "") !== String(value)) throw fail("PAYMENT_METADATA_MISMATCH", `Pi payment metadata does not match ${field}.`);
   }
-  if (Number(metadata.duration_days) !== Number(expected.durationDays)) throw fail("PAYMENT_METADATA_MISMATCH", "Pi payment metadata does not match duration_days.");
+  const metadataDuration = metadata.duration_days ?? metadata.duration;
+  if (Number(metadataDuration) !== Number(expected.durationDays)) throw fail("PAYMENT_METADATA_MISMATCH", "Pi payment metadata does not match duration.");
   return true;
 }
 
