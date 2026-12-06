@@ -56,6 +56,11 @@ const {
   projectUpdatesModerationHistoryRouter
 } = require("./src/project-updates-moderation-history");
 
+const {
+  isAllowedAdminOriginForPath,
+  adminOriginRouteUsesCredentials
+} = require("./src/admin-cors-policy");
+
 
 /* =========================================================
    APPLICATION INITIALIZATION
@@ -96,24 +101,18 @@ app.use(
     const origin = String(req.get("Origin") || "");
     const path = String(req.path || "");
 
-    const isAdminSession =
-      path === "/api/admin/session" ||
-      path.startsWith("/api/admin/session/");
-
-    const isProjectUpdatesRoute =
-      path === "/api/project-updates" ||
-      path.startsWith("/api/project-updates/");
-
     const adminOrigin = String(
       process.env.ALBUKHR_ADMIN_SESSION_ORIGIN || ""
     ).trim();
 
-    // The approved Admin origin may call Admin-session routes and the
-    // dedicated Project Updates gateway. It is not allowlisted globally.
-    const isAllowedAdminOrigin =
-      (isAdminSession || isProjectUpdatesRoute) &&
-      Boolean(adminOrigin) &&
-      origin === adminOrigin;
+    // Exact Admin-origin exceptions are limited to explicitly approved
+    // routes. The Pi inspector uses Bearer auth and does not receive
+    // credentialed CORS access.
+    const isAllowedAdminOrigin = isAllowedAdminOriginForPath({
+      path,
+      origin,
+      adminOrigin
+    });
 
     // Preserve the existing ALLOWED_ORIGINS behavior.
     const isExistingAllowedOrigin =
@@ -153,7 +152,7 @@ app.use(
     return callback(null, {
       // Reflect the exact request Origin; never use "*".
       origin: true,
-      credentials: isAllowedAdminOrigin,
+      credentials: isAllowedAdminOrigin && adminOriginRouteUsesCredentials(path),
       methods: [
         "GET",
         "POST",
