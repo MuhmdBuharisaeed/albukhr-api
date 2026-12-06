@@ -13,6 +13,7 @@
     "test:financial-readiness": "node --test test/mainnet-financial-readiness.test.js test/published-term-projection.test.js",
     "test:staking-policy-acceptance": "node --test test/staking-policy-acceptance-core.test.js",
     "test:staking-durations": "node --test test/staking-duration-catalogue.test.js",
+    "test:core-stake-admission": "node --test test/core-stake-admission.test.js",
     "test:project-updates": "node --test test/project-updates-validation.test.js",
     "test:project-updates-access": "node --test test/project-updates-admin-access.test.js",
     "test:wallet": "node --test test/wallet-balance-service.test.js",
