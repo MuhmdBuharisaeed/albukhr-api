@@ -24,24 +24,25 @@ const TEST_FILES = [
   "test/dapp-service-v2-gateway-integration.test.js",
   "test/external-owner-identity-helper-acl.test.js",
   "tests/a2u-reconciliation-inspector.test.js",
+  "tests/a2u-reconciliation-queue-projection.test.js",
   "tests/a2u-reconciliation-router-transform.test.js",
   "tests/a2u-runtime-gate.test.js",
   "tests/a2u-source-gate.test.js",
   "tests/a2u-uncertain-outcome.test.js",
-  "tests/a2u-reconciliation-queue-projection.test.js",
-  "tests/admin-session-policy.test.js",
   "tests/admin-cors-policy.test.js",
+  "tests/admin-session-policy.test.js",
   "tests/current-schema-admin-contract.test.js",
   "tests/contributor-preinvite-gateway.test.js",
   "tests/e4313-migration-static.test.cjs",
   "tests/full-gateway-regression.test.js",
   "tests/legacy-route-patch.test.js",
   "tests/mainnet-identity-gateway.test.js",
+  "tests/mainnet-a2u-inspector-admin-lookup-grants.test.cjs",
+  "tests/mainnet-withdrawal-review-attempt-guard.test.cjs",
   "tests/pi-client-auth.test.js",
   "tests/verify_patch.test.js",
   "tests/withdrawal-balance-model.test.js",
-  "tests/withdrawal-history-contract.test.js",
-  "tests/mainnet-withdrawal-review-attempt-guard.test.cjs"
+  "tests/withdrawal-history-contract.test.js"
 ];
 
 const missing = TEST_FILES.filter((file) => !fs.existsSync(path.join(ROOT, file)));
