@@ -58,3 +58,34 @@ jobs:
 
       - name: Run API-local offline regression tests
         run: npm run test:offline
+
+      # This repository's QA test expects api/, app/ and qa/ as sibling
+      # directories. Build that isolated layout explicitly so the test imports
+      # the exact API commit under test and the checked-out ALBUKHR App source.
+      - name: Check out ALBUKHR App for cross-repository QA
+        uses: actions/checkout@v4
+        with:
+          repository: MuhmdBuharisaeed/albukhr-app
+          ref: main
+          path: .qa-workspace/app
+          persist-credentials: false
+
+      - name: Run Core staking duration alignment QA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          qa_root=".qa-workspace/contract"
+          mkdir -p "$qa_root/api/src" "$qa_root/app/js" "$qa_root/qa"
+
+          install -m 0644 src/staking-duration-catalogue.js \
+            "$qa_root/api/src/staking-duration-catalogue.js"
+          install -m 0644 .qa-workspace/app/js/staking.js \
+            "$qa_root/app/js/staking.js"
+          install -m 0644 qa/core-staking-duration-alignment.test.cjs \
+            "$qa_root/qa/core-staking-duration-alignment.test.cjs"
+
+          echo "[core-staking-duration-qa] API commit: $(git rev-parse HEAD)"
+          echo "[core-staking-duration-qa] App commit: $(git -C .qa-workspace/app rev-parse HEAD)"
+          echo "[core-staking-duration-qa] Running API/App duration contract test..."
+          node --test "$qa_root/qa/core-staking-duration-alignment.test.cjs"
