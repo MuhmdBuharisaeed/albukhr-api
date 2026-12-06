@@ -34,6 +34,7 @@ function input(overrides = {}) {
     termHash: HASH,
     policyRevision: "1.0",
     policyHash: "b".repeat(64),
+    sessionFingerprint: "c".repeat(64),
     requestId: IDS.request,
     ...overrides,
   };
@@ -123,6 +124,7 @@ test("reserve preserves the exact PI decimal string and sends the canonical Main
   assert.equal(calls[0].args.p_amount, "12.5000000");
   assert.equal(calls[0].args.p_request_id, IDS.request);
   assert.equal(calls[0].args.p_policy_revision, "1.0");
+  assert.equal(calls[0].args.p_session_fingerprint, "c".repeat(64));
 });
 
 test("all six approved new-stake durations are accepted", async () => {
@@ -188,7 +190,7 @@ test("request, project, term and acceptance identifiers must be UUIDs", async ()
 });
 
 test("hash and policy revision inputs must be present and valid", async () => {
-  for (const change of [{ termHash: "bad" }, { policyHash: "bad" }, { policyRevision: "" }]) {
+  for (const change of [{ termHash: "bad" }, { policyHash: "bad" }, { policyRevision: "" }, { sessionFingerprint: "bad" }, { sessionFingerprint: "" }]) {
     const { service, calls } = makeService();
     await expectRejectCode(service.reserve(input(change)), "INVALID_INPUT");
     assert.equal(calls.length, 0);
@@ -325,6 +327,39 @@ test("admission release rejects a mismatched database response", async () => {
   })), "RPC_IDENTITY_MISMATCH");
 });
 
+
+test("reservation requires the server-derived session fingerprint", async () => {
+  const { service, calls } = makeService();
+  await expectRejectCode(service.reserve(input({ sessionFingerprint: undefined })), "INVALID_INPUT");
+  assert.equal(calls.length, 0);
+});
+
+test("binding accepts an expired deadline only for an exact idempotent payment-bound replay", async () => {
+  const exact = makeService((name, args) => ({
+    data: rpcResponse(args, { state: "payment_bound", payment_id: "pi-payment-001", idempotent: true, expires_at: "2026-12-06T11:59:00.000Z" }),
+  }));
+  const accepted = await exact.service.bindPayment(input({ admissionId: IDS.admission, paymentId: "pi-payment-001" }));
+  assert.equal(accepted.state, "payment_bound");
+  assert.equal(accepted.idempotent, true);
+
+  const wrongPayment = makeService((name, args) => ({
+    data: rpcResponse(args, { state: "payment_bound", payment_id: "other-payment", idempotent: true, expires_at: "2026-12-06T11:59:00.000Z" }),
+  }));
+  await expectRejectCode(wrongPayment.service.bindPayment(input({ admissionId: IDS.admission, paymentId: "pi-payment-001" })), "ADMISSION_EXPIRED");
+
+  const nonIdempotent = makeService((name, args) => ({
+    data: rpcResponse(args, { state: "payment_bound", payment_id: "pi-payment-001", idempotent: false, expires_at: "2026-12-06T11:59:00.000Z" }),
+  }));
+  await expectRejectCode(nonIdempotent.service.bindPayment(input({ admissionId: IDS.admission, paymentId: "pi-payment-001" })), "ADMISSION_EXPIRED");
+});
+
+test("payment metadata builder also supports the uncertain state used immediately before Pi SDK invocation", () => {
+  const admission = { admissionId: IDS.admission, state: "uncertain", network: "mainnet", assetCode: "PI" };
+  const metadata = buildCoreStakePaymentMetadata({ project_code: "AZMAN-4080" }, admission);
+  assert.equal(metadata.core_stake_admission_id, IDS.admission);
+  assert.equal(metadata.core_stake_admission_version, "v1");
+});
+
 test("payment metadata can be built only from a valid reserved Mainnet PI admission", () => {
   const admission = {
     admissionId: IDS.admission, state: "reserved", network: "mainnet", assetCode: "PI",
@@ -334,7 +369,7 @@ test("payment metadata can be built only from a valid reserved Mainnet PI admiss
   assert.equal(metadata.core_stake_admission_version, "v1");
   assert.equal(metadata.network, "mainnet");
   assert.equal(metadata.action, "core_investment");
-  assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, state: "uncertain" }), /reserved admission/i);
+  assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, state: "settled" }), /reserved\/uncertain admission/i);
   assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, network: "testnet" }), /Mainnet PI admission/i);
   assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, assetCode: "USD" }), /Mainnet PI admission/i);
 });
@@ -346,12 +381,13 @@ test("payment metadata assertion requires exact admission, project, term and pol
     termHash: HASH, policyRevision: "1.0", policyHash: "b".repeat(64),
   };
   const payment = { metadata: {
-    core_stake_admission_id: IDS.admission, network: "mainnet", action: "core_investment",
-    project_code: "AZMAN-4080", duration_days: 90, term_version_id: IDS.term,
+    core_stake_admission_id: IDS.admission, core_stake_admission_version: "v1",
+    network: "mainnet", action: "core_investment",
+    project_code: "AZMAN-4080", duration: 90, term_version_id: IDS.term,
     acceptance_id: IDS.acceptance, term_hash: HASH, policy_revision: "1.0", policy_hash: "b".repeat(64),
   } };
   assert.equal(assertCoreStakePaymentMetadata(payment, expected), true);
-  for (const field of ["core_stake_admission_id", "network", "action", "project_code", "duration_days", "term_version_id", "acceptance_id", "term_hash", "policy_revision", "policy_hash"]) {
+  for (const field of ["core_stake_admission_id", "core_stake_admission_version", "network", "action", "project_code", "duration", "term_version_id", "acceptance_id", "term_hash", "policy_revision", "policy_hash"]) {
     const altered = structuredClone(payment);
     altered.metadata[field] = field === "duration_days" ? 180 : "tampered";
     assert.throws(() => assertCoreStakePaymentMetadata(altered, expected), /does not match/i, field);
