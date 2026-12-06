@@ -205,7 +205,8 @@ function createCoreStakeAdmissionService({ supabase, now = () => Date.now(), req
     const admissionId = uuid(input.admissionId, "admission_id");
     const paymentId = text(input.paymentId, "payment_id", 200);
     const verifiedState = text(input.verifiedPaymentState, "verified_payment_state", 40).toLowerCase();
-    if (!input.verifiedByTrustedPiApi || !["cancelled", "failed"].includes(verifiedState)) {
+    // Fail closed: a truthy string/object is not proof of server-side verification.
+    if (input.verifiedByTrustedPiApi !== true || !["cancelled", "failed"].includes(verifiedState)) {
       throw fail("UNVERIFIED_RELEASE", "Release requires a server-verified cancelled/failed Pi payment.");
     }
     const requestId = uuid(input.requestId || requestIdFactory(), "request_id");
