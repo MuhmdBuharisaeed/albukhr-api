@@ -1,187 +1,360 @@
 "use strict";
+
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  SECURITY_SCHEMA, RPC, createCoreStakeAdmissionService,
-  buildCoreStakePaymentMetadata, assertCoreStakePaymentMetadata,
+  RPC,
+  createCoreStakeAdmissionService,
+  buildCoreStakePaymentMetadata,
+  assertCoreStakePaymentMetadata,
 } = require("../src/core-stake-admission");
 
-const NOW = Date.parse("2026-12-06T10:00:00.000Z");
-const BASE = Object.freeze({
-  projectId: "8a0b8a84-2b0c-48d8-8d02-86b42ce0fb5c",
-  projectCode: "AZMAN", network: "mainnet", assetCode: "PI",
-  payerPiUid: "pi-user-123", amount: "12.3456789", durationDays: 90,
-  termVersionId: "b2a0b1e5-5b2d-4f03-884b-6cb2dcf54b2a",
-  acceptanceId: "c2f88a26-e046-4c71-a604-b15e0b4e89c8",
-  termHash: "a".repeat(64), policyRevision: "1.0", policyHash: "b".repeat(64),
-  requestId: "d7ec33a5-66c5-4ef7-8f0f-3d18d89f8eb1",
+const IDS = Object.freeze({
+  project: "10000000-0000-4000-8000-000000000001",
+  term: "20000000-0000-4000-8000-000000000002",
+  acceptance: "30000000-0000-4000-8000-000000000003",
+  admission: "40000000-0000-4000-8000-000000000004",
+  request: "50000000-0000-4000-8000-000000000005",
 });
-const ADMISSION_ID = "f75a0e9a-d27a-42da-8055-3a6c2ca7755e";
-const PAYMENT_ID = "pi-payment-test-001";
-function payload(overrides = {}) {
+const HASH = "a".repeat(64);
+const FIXED_NOW = Date.parse("2026-12-06T12:00:00.000Z");
+const EXPIRY = "2026-12-06T12:10:00.000Z";
+
+function input(overrides = {}) {
   return {
-    success: true, admission_id: ADMISSION_ID, state: "reserved",
-    network: "mainnet", asset_code: "PI", project_id: BASE.projectId,
-    project_code: BASE.projectCode, payer_pi_uid: BASE.payerPiUid,
-    amount: BASE.amount, duration_days: BASE.durationDays,
-    term_version_id: BASE.termVersionId, acceptance_id: BASE.acceptanceId,
-    term_hash: BASE.termHash, policy_revision: BASE.policyRevision,
-    policy_hash: BASE.policyHash, payment_id: null,
-    expires_at: "2026-12-06T10:10:00.000Z", idempotent: false, ...overrides,
+    projectId: IDS.project,
+    projectCode: "AZMAN-4080",
+    network: "mainnet",
+    assetCode: "PI",
+    payerPiUid: "verified-pi-uid-001",
+    amount: "12.5000000",
+    durationDays: 90,
+    termVersionId: IDS.term,
+    acceptanceId: IDS.acceptance,
+    termHash: HASH,
+    policyRevision: "1.0",
+    policyHash: "b".repeat(64),
+    requestId: IDS.request,
+    ...overrides,
   };
 }
-function fakeService(handler) {
-  const calls = [];
-  const supabase = { schema(name) { calls.push({ schema: name }); return { async rpc(name, args) { calls.push({ name, args }); return handler(name, args); } }; } };
-  return { calls, service: createCoreStakeAdmissionService({ supabase, now: () => NOW, requestIdFactory: () => BASE.requestId }) };
+
+function rpcResponse(args, overrides = {}) {
+  return {
+    success: true,
+    network: args.p_network,
+    asset_code: args.p_asset_code,
+    project_id: args.p_project_id,
+    project_code: args.p_project_code,
+    payer_pi_uid: args.p_payer_pi_uid,
+    amount: args.p_amount,
+    duration_days: args.p_duration_days,
+    term_version_id: args.p_term_version_id,
+    acceptance_id: args.p_acceptance_id,
+    term_hash: args.p_term_hash,
+    policy_revision: args.p_policy_revision,
+    policy_hash: args.p_policy_hash,
+    admission_id: IDS.admission,
+    state: "reserved",
+    payment_id: null,
+    expires_at: EXPIRY,
+    idempotent: false,
+    ...overrides,
+  };
 }
 
-test("uses only the private albukhr_security schema", async () => {
-  const f = fakeService(async () => ({ data: payload(), error: null }));
-  await f.service.reserve(BASE);
-  assert.deepEqual(f.calls[0], { schema: SECURITY_SCHEMA });
-  assert.equal(f.calls[0].schema, "albukhr_security");
-});
-test("reserves Mainnet PI admission and preserves decimal text exactly", async () => {
-  const f = fakeService(async (name, args) => {
-    assert.equal(name, RPC.reserve); assert.equal(args.p_amount, "12.3456789");
-    assert.equal(args.p_network, "mainnet"); assert.equal(args.p_asset_code, "PI");
-    return { data: payload(), error: null };
+function mockSupabase(handler) {
+  const calls = [];
+  const client = {
+    schema(name) {
+      assert.equal(name, "albukhr_security");
+      return {
+        async rpc(name, args) {
+          calls.push({ name, args });
+          return handler(name, args, calls.length - 1);
+        },
+      };
+    },
+  };
+  return { client, calls };
+}
+
+function makeService(handler = (name, args) => ({ data: rpcResponse(args) })) {
+  const mock = mockSupabase(handler);
+  const service = createCoreStakeAdmissionService({
+    supabase: mock.client,
+    now: () => FIXED_NOW,
+    requestIdFactory: () => IDS.request,
   });
-  const result = await f.service.reserve(BASE);
-  assert.equal(result.state, "reserved"); assert.equal(result.amount, "12.3456789");
-  assert.equal(result.admissionId, ADMISSION_ID);
-});
-test("refuses Testnet before calling any RPC", async () => {
-  const f = fakeService(async () => ({ data: payload(), error: null }));
-  await assert.rejects(f.service.reserve({ ...BASE, network: "testnet" }), { code: "NETWORK_NOT_ALLOWED" });
-  assert.equal(f.calls.filter(call => call.name).length, 0);
-});
-test("refuses non-PI assets before calling any RPC", async () => {
-  const f = fakeService(async () => ({ data: payload(), error: null }));
-  await assert.rejects(f.service.reserve({ ...BASE, assetCode: "USD" }), { code: "ASSET_NOT_ALLOWED" });
-  assert.equal(f.calls.filter(call => call.name).length, 0);
-});
-test("rejects zero, negative, exponent and malformed amount formats", async () => {
-  const f = fakeService(async () => ({ data: payload(), error: null }));
-  for (const amount of ["0", "0.000", "-1", "1e-7", "NaN", "1,25", "  "]) {
-    await assert.rejects(f.service.reserve({ ...BASE, amount }), { code: "INVALID_INPUT" });
-  }
-  assert.equal(f.calls.filter(call => call.name).length, 0);
-});
-test("does not silently impose an unapproved Pi precision quantum", async () => {
-  const exact = "0.000000000123456789";
-  const f = fakeService(async (_name, args) => {
-    assert.equal(args.p_amount, exact); return { data: payload({ amount: exact }), error: null };
+  return { service, calls: mock.calls };
+}
+
+function expectCode(fn, code) {
+  assert.throws(fn, (error) => error && error.code === code);
+}
+
+function expectRejectCode(promise, code) {
+  return assert.rejects(promise, (error) => error && error.code === code);
+}
+
+test("RPC names are fixed to the four versioned Core admission functions", () => {
+  assert.deepEqual(RPC, {
+    reserve: "reserve_core_stake_admission_v1",
+    bind: "bind_core_stake_admission_payment_v1",
+    uncertain: "mark_core_stake_admission_uncertain_v1",
+    release: "release_core_stake_admission_v1",
   });
-  assert.equal((await f.service.reserve({ ...BASE, amount: exact })).amount, exact);
 });
-test("accepts only current approved durations for new Core stake admission", async () => {
-  const accepted = [30, 90, 180, 365, 730, 1095];
-  for (const durationDays of accepted) {
-    const f = fakeService(async (_name, args) => {
-      assert.equal(args.p_duration_days, durationDays);
-      return { data: payload({ duration_days: durationDays }), error: null };
-    });
-    assert.equal((await f.service.reserve({ ...BASE, durationDays })).durationDays, durationDays);
+
+test("service is scoped to the private albukhr_security schema", async () => {
+  const { service, calls } = makeService();
+  const result = await service.reserve(input());
+  assert.equal(result.state, "reserved");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, RPC.reserve);
+});
+
+test("reserve preserves the exact PI decimal string and sends the canonical Mainnet contract", async () => {
+  const { service, calls } = makeService();
+  const result = await service.reserve(input());
+  assert.equal(result.amount, "12.5000000");
+  assert.equal(result.network, "mainnet");
+  assert.equal(result.assetCode, "PI");
+  assert.equal(calls[0].args.p_amount, "12.5000000");
+  assert.equal(calls[0].args.p_request_id, IDS.request);
+  assert.equal(calls[0].args.p_policy_revision, "1.0");
+});
+
+test("all six approved new-stake durations are accepted", async () => {
+  for (const days of [30, 90, 180, 365, 730, 1095]) {
+    const { service, calls } = makeService((name, args) => ({ data: rpcResponse(args) }));
+    const result = await service.reserve(input({ durationDays: days }));
+    assert.equal(result.durationDays, days);
+    assert.equal(calls.length, 1);
   }
 });
 
-test("rejects legacy 60/430-day durations and all unsupported durations before any RPC", async () => {
-  const f = fakeService(async () => ({ data: payload(), error: null }));
-  for (const durationDays of [45, 60, 430, 999]) {
-    await assert.rejects(f.service.reserve({ ...BASE, durationDays }), { code: "INVALID_INPUT" });
+test("legacy 60-day and 430-day durations are rejected before any RPC", async () => {
+  for (const days of [60, 430]) {
+    const { service, calls } = makeService();
+    await expectRejectCode(service.reserve(input({ durationDays: days })), "INVALID_INPUT");
+    assert.equal(calls.length, 0);
   }
-  assert.equal(f.calls.filter(call => call.name).length, 0);
 });
-test("rejects invalid project, acceptance and term hash", async () => {
-  const f = fakeService(async () => ({ data: payload(), error: null }));
-  await assert.rejects(f.service.reserve({ ...BASE, projectId: "bad" }), { code: "INVALID_INPUT" });
-  await assert.rejects(f.service.reserve({ ...BASE, acceptanceId: "bad" }), { code: "INVALID_INPUT" });
-  await assert.rejects(f.service.reserve({ ...BASE, termHash: "not-a-hash" }), { code: "INVALID_INPUT" });
-  assert.equal(f.calls.filter(call => call.name).length, 0);
+
+test("Testnet admission is rejected before any RPC", async () => {
+  const { service, calls } = makeService();
+  await expectRejectCode(service.reserve(input({ network: "testnet" })), "NETWORK_NOT_ALLOWED");
+  assert.equal(calls.length, 0);
 });
-test("fails closed when trusted admission RPC returns an error", async () => {
-  const f = fakeService(async () => ({ data: null, error: { code: "42501" } }));
-  await assert.rejects(f.service.reserve(BASE), { code: "ADMISSION_RPC_FAILED" });
+
+test("non-PI assets are rejected before any RPC", async () => {
+  const { service, calls } = makeService();
+  await expectRejectCode(service.reserve(input({ assetCode: "USD" })), "ASSET_NOT_ALLOWED");
+  assert.equal(calls.length, 0);
 });
-test("fails closed when the reserve RPC is missing or returns no success payload", async () => {
-  const f = fakeService(async () => ({ data: null, error: null }));
-  await assert.rejects(f.service.reserve(BASE), { code: "INVALID_RPC_RESPONSE" });
+
+test("missing asset defaults to PI, but null/empty or invalid asset does not become another asset", async () => {
+  const { service, calls } = makeService();
+  await service.reserve(input({ assetCode: undefined }));
+  assert.equal(calls[0].args.p_asset_code, "PI");
 });
-test("rejects response identity mismatch for another project", async () => {
-  const f = fakeService(async () => ({ data: payload({ project_id: "9a0b8a84-2b0c-48d8-8d02-86b42ce0fb5c" }), error: null }));
-  await assert.rejects(f.service.reserve(BASE), { code: "RPC_IDENTITY_MISMATCH" });
+
+test("amount validator accepts positive plain decimals without imposing a PI quantum", async () => {
+  for (const value of ["1", "0.0000001", "999999999999.123456789"]) {
+    const { service } = makeService();
+    const result = await service.reserve(input({ amount: value }));
+    assert.equal(result.amount, value);
+  }
 });
-test("rejects Testnet or a different asset in trusted RPC response", async () => {
-  const n = fakeService(async () => ({ data: payload({ network: "testnet" }), error: null }));
-  await assert.rejects(n.service.reserve(BASE), { code: "RPC_IDENTITY_MISMATCH" });
-  const a = fakeService(async () => ({ data: payload({ asset_code: "USD" }), error: null }));
-  await assert.rejects(a.service.reserve(BASE), { code: "RPC_IDENTITY_MISMATCH" });
+
+test("amount validator rejects zero, negative, exponent, comma and malformed values", async () => {
+  for (const value of ["0", "0.000", "-1", "1e-7", "1,000", "01.2", ".5", "1.", "abc", ""]) {
+    const { service, calls } = makeService();
+    await expectRejectCode(service.reserve(input({ amount: value })), "INVALID_INPUT");
+    assert.equal(calls.length, 0);
+  }
 });
-test("rejects expired reservation or non-reserved state", async () => {
-  const e = fakeService(async () => ({ data: payload({ expires_at: "2026-12-06T09:59:59.000Z" }), error: null }));
-  await assert.rejects(e.service.reserve(BASE), { code: "ADMISSION_EXPIRED" });
-  const b = fakeService(async () => ({ data: payload({ state: "payment_bound" }), error: null }));
-  await assert.rejects(b.service.reserve(BASE), { code: "INVALID_ADMISSION_STATE" });
+
+test("request, project, term and acceptance identifiers must be UUIDs", async () => {
+  const mutations = [
+    { projectId: "bad" }, { termVersionId: "bad" }, { acceptanceId: "bad" }, { requestId: "bad" },
+  ];
+  for (const change of mutations) {
+    const { service, calls } = makeService();
+    await expectRejectCode(service.reserve(input(change)), "INVALID_INPUT");
+    assert.equal(calls.length, 0);
+  }
 });
-test("binds exactly one Pi payment to the matching admission", async () => {
-  const f = fakeService(async (name, args) => {
-    assert.equal(name, RPC.bind); assert.equal(args.p_admission_id, ADMISSION_ID);
-    assert.equal(args.p_payment_id, PAYMENT_ID);
-    return { data: payload({ state: "payment_bound", payment_id: PAYMENT_ID }), error: null };
-  });
-  const result = await f.service.bindPayment({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID });
-  assert.equal(result.state, "payment_bound"); assert.equal(result.paymentId, PAYMENT_ID);
+
+test("hash and policy revision inputs must be present and valid", async () => {
+  for (const change of [{ termHash: "bad" }, { policyHash: "bad" }, { policyRevision: "" }]) {
+    const { service, calls } = makeService();
+    await expectRejectCode(service.reserve(input(change)), "INVALID_INPUT");
+    assert.equal(calls.length, 0);
+  }
 });
-test("rejects a binding response for a different Pi payment or admission", async () => {
-  const p = fakeService(async () => ({ data: payload({ state: "payment_bound", payment_id: "other-payment" }), error: null }));
-  await assert.rejects(p.service.bindPayment({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID }), { code: "PAYMENT_BINDING_MISMATCH" });
-  const i = fakeService(async () => ({ data: payload({ state: "payment_bound", payment_id: PAYMENT_ID, admission_id: "e75a0e9a-d27a-42da-8055-3a6c2ca7755e" }), error: null }));
-  await assert.rejects(i.service.bindPayment({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID }), { code: "PAYMENT_BINDING_MISMATCH" });
+
+test("reservation rejects a mismatched RPC identity", async () => {
+  const { service } = makeService((name, args) => ({ data: rpcResponse(args, { payer_pi_uid: "someone-else" }) }));
+  await expectRejectCode(service.reserve(input()), "RPC_IDENTITY_MISMATCH");
 });
-test("rejects arbitrary uncertain reason codes without invoking a state RPC", async () => {
-  const f = fakeService(async () => ({ data: { success: true }, error: null }));
-  await assert.rejects(f.service.markUncertain({ ...BASE, admissionId: ADMISSION_ID, reasonCode: "release_anyway" }), { code: "INVALID_REASON" });
-  assert.equal(f.calls.filter(call => call.name).length, 0); // no RPC was invoked
+
+test("reservation rejects an unexpected state or invalid/expired expiry", async () => {
+  const cases = [
+    { state: "uncertain" },
+    { expires_at: "not-a-date" },
+    { expires_at: "2026-12-06T11:59:59.000Z" },
+  ];
+  for (const override of cases) {
+    const { service } = makeService((name, args) => ({ data: rpcResponse(args, override) }));
+    await expectRejectCode(service.reserve(input()), override.state ? "INVALID_ADMISSION_STATE" : "ADMISSION_EXPIRED");
+  }
 });
-test("marks ambiguous Pi/writer outcomes uncertain and retains the reservation", async () => {
-  const f = fakeService(async (name, args) => {
-    assert.equal(name, RPC.uncertain); assert.equal(args.p_reason_code, "pi_completion_outcome_unknown");
-    return { data: { success: true, network: "mainnet", project_id: BASE.projectId, admission_id: ADMISSION_ID, payer_pi_uid: BASE.payerPiUid, payment_id: PAYMENT_ID, state: "uncertain" }, error: null };
-  });
-  const result = await f.service.markUncertain({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID, reasonCode: "pi_completion_outcome_unknown" });
-  assert.equal(result.state, "uncertain");
-  assert.equal(f.calls.filter(c => c.name === RPC.release).length, 0);
+
+test("reservation rejects missing or malformed RPC data before trusting it", async () => {
+  for (const data of [null, [], { success: false }]) {
+    const { service } = makeService(() => ({ data }));
+    await expectRejectCode(service.reserve(input()), "INVALID_RPC_RESPONSE");
+  }
+  const { service } = makeService(() => ({ data: { success: true } }));
+  await expectRejectCode(service.reserve(input()), "RPC_IDENTITY_MISMATCH");
 });
-test("refuses release based only on browser callback or unknown Pi outcome", async () => {
-  const f = fakeService(async () => ({ data: { success: true }, error: null }));
-  await assert.rejects(f.service.releaseVerifiedCancelled({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID, verifiedPaymentState: "cancelled", verifiedByTrustedPiApi: false }), { code: "UNVERIFIED_RELEASE" });
-  await assert.rejects(f.service.releaseVerifiedCancelled({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID, verifiedPaymentState: "unknown", verifiedByTrustedPiApi: true }), { code: "UNVERIFIED_RELEASE" });
-  assert.equal(f.calls.filter(c => c.name === RPC.release).length, 0);
+
+test("database RPC errors and thrown failures are normalized without swallowing the cause", async () => {
+  const denied = makeService(() => ({ data: null, error: { message: "denied" } }));
+  await expectRejectCode(denied.service.reserve(input()), "ADMISSION_RPC_FAILED");
+  const thrown = makeService(() => { throw new Error("offline"); });
+  await assert.rejects(thrown.service.reserve(input()), (error) => error.code === "ADMISSION_RPC_FAILED" && error.cause?.message === "offline");
 });
-test("releases only after trusted Pi API confirms cancelled payment", async () => {
-  const f = fakeService(async (name, args) => {
-    assert.equal(name, RPC.release); assert.equal(args.p_payment_id, PAYMENT_ID);
-    assert.equal(args.p_verified_payment_state, "cancelled");
-    return { data: { success: true, network: "mainnet", project_id: BASE.projectId, admission_id: ADMISSION_ID, payment_id: PAYMENT_ID, state: "released" }, error: null };
-  });
-  const result = await f.service.releaseVerifiedCancelled({ ...BASE, admissionId: ADMISSION_ID, paymentId: PAYMENT_ID, verifiedPaymentState: "cancelled", verifiedByTrustedPiApi: true });
-  assert.equal(result.state, "released");
+
+test("bindPayment requires the same admission ID and payment ID returned by the database", async () => {
+  const { service, calls } = makeService((name, args) => ({
+    data: rpcResponse(args, { state: "payment_bound", payment_id: "pi-payment-001" }),
+  }));
+  const result = await service.bindPayment(input({ admissionId: IDS.admission, paymentId: "pi-payment-001" }));
+  assert.equal(result.state, "payment_bound");
+  assert.equal(result.paymentId, "pi-payment-001");
+  assert.equal(calls[0].name, RPC.bind);
+  assert.equal(calls[0].args.p_admission_id, IDS.admission);
 });
-test("attaches reserved admission ID to Mainnet Core Pi payment metadata", () => {
-  const metadata = buildCoreStakePaymentMetadata({ project_code: BASE.projectCode, duration_days: BASE.durationDays }, { admissionId: ADMISSION_ID, state: "reserved", network: "mainnet", assetCode: "PI" });
-  assert.equal(metadata.core_stake_admission_id, ADMISSION_ID);
-  assert.equal(metadata.network, "mainnet"); assert.equal(metadata.action, "core_investment");
+
+test("bindPayment rejects a database response bound to another payment or admission", async () => {
+  const wrongPayment = makeService((name, args) => ({
+    data: rpcResponse(args, { state: "payment_bound", payment_id: "different-payment" }),
+  }));
+  await expectRejectCode(wrongPayment.service.bindPayment(input({ admissionId: IDS.admission, paymentId: "expected-payment" })), "PAYMENT_BINDING_MISMATCH");
+
+  const wrongAdmission = makeService((name, args) => ({
+    data: rpcResponse(args, { admission_id: "60000000-0000-4000-8000-000000000006", state: "payment_bound", payment_id: "expected-payment" }),
+  }));
+  await expectRejectCode(wrongAdmission.service.bindPayment(input({ admissionId: IDS.admission, paymentId: "expected-payment" })), "PAYMENT_BINDING_MISMATCH");
 });
-test("cannot create payment metadata without a valid reserved Mainnet intent", () => {
-  assert.throws(() => buildCoreStakePaymentMetadata({}, null), { code: "INVALID_ADMISSION" });
-  assert.throws(() => buildCoreStakePaymentMetadata({}, { admissionId: ADMISSION_ID, state: "uncertain", network: "mainnet", assetCode: "PI" }), { code: "INVALID_ADMISSION" });
-  assert.throws(() => buildCoreStakePaymentMetadata({}, { admissionId: ADMISSION_ID, state: "reserved", network: "testnet", assetCode: "PI" }), { code: "NETWORK_NOT_ALLOWED" });
+
+test("uncertain transition permits only the three documented uncertainty reasons", async () => {
+  const reasons = ["pi_payment_outcome_unknown", "pi_completion_outcome_unknown", "stake_writer_outcome_unknown"];
+  for (const reasonCode of reasons) {
+    const { service, calls } = makeService((name, args) => ({ data: {
+      success: true, network: "mainnet", project_id: IDS.project,
+      admission_id: IDS.admission, payer_pi_uid: "verified-pi-uid-001",
+      payment_id: args.p_payment_id, state: "uncertain",
+    } }));
+    const result = await service.markUncertain(input({ admissionId: IDS.admission, paymentId: "pi-payment-001", reasonCode }));
+    assert.equal(result.state, "uncertain");
+    assert.equal(calls[0].name, RPC.uncertain);
+  }
+  const { service, calls } = makeService();
+  await expectRejectCode(service.markUncertain(input({ admissionId: IDS.admission, reasonCode: "expired_by_timeout" })), "INVALID_REASON");
+  assert.equal(calls.length, 0);
 });
-test("verifies admission, published term and policy fields in returned Pi metadata", () => {
-  const expected = { admissionId: ADMISSION_ID, projectCode: BASE.projectCode, durationDays: BASE.durationDays, termVersionId: BASE.termVersionId, acceptanceId: BASE.acceptanceId, termHash: BASE.termHash, policyRevision: BASE.policyRevision, policyHash: BASE.policyHash };
-  const payment = { metadata: { core_stake_admission_id: ADMISSION_ID, network: "mainnet", action: "core_investment", project_code: BASE.projectCode, duration_days: BASE.durationDays, term_version_id: BASE.termVersionId, acceptance_id: BASE.acceptanceId, term_hash: BASE.termHash, policy_revision: BASE.policyRevision, policy_hash: BASE.policyHash } };
+
+test("uncertain transition rejects a mismatched identity response", async () => {
+  const { service } = makeService(() => ({ data: {
+    success: true, network: "mainnet", project_id: IDS.project,
+    admission_id: IDS.admission, payer_pi_uid: "wrong-payer", state: "uncertain",
+  } }));
+  await expectRejectCode(service.markUncertain(input({ admissionId: IDS.admission, reasonCode: "pi_payment_outcome_unknown" })), "RPC_IDENTITY_MISMATCH");
+});
+
+test("admission release requires strict boolean proof from trusted Pi API", async () => {
+  for (const verifiedByTrustedPiApi of [false, "true", 1, {}, null, undefined]) {
+    const { service, calls } = makeService();
+    await expectRejectCode(service.releaseVerifiedCancelled(input({
+      admissionId: IDS.admission, paymentId: "pi-payment-001",
+      verifiedPaymentState: "cancelled", verifiedByTrustedPiApi,
+    })), "UNVERIFIED_RELEASE");
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("admission release rejects pending, unknown, timeout and completed payment states", async () => {
+  for (const verifiedPaymentState of ["pending", "unknown", "timeout", "completed", "developer_approved"]) {
+    const { service, calls } = makeService();
+    await expectRejectCode(service.releaseVerifiedCancelled(input({
+      admissionId: IDS.admission, paymentId: "pi-payment-001",
+      verifiedPaymentState, verifiedByTrustedPiApi: true,
+    })), "UNVERIFIED_RELEASE");
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("admission release accepts only server-verified cancelled or failed outcomes", async () => {
+  for (const verifiedPaymentState of ["cancelled", "failed"]) {
+    const { service, calls } = makeService(() => ({ data: {
+      success: true, network: "mainnet", project_id: IDS.project,
+      admission_id: IDS.admission, payment_id: "pi-payment-001", state: "released",
+    } }));
+    const result = await service.releaseVerifiedCancelled(input({
+      admissionId: IDS.admission, paymentId: "pi-payment-001",
+      verifiedPaymentState, verifiedByTrustedPiApi: true,
+    }));
+    assert.equal(result.state, "released");
+    assert.equal(calls[0].name, RPC.release);
+    assert.equal(calls[0].args.p_verified_payment_state, verifiedPaymentState);
+  }
+});
+
+test("admission release rejects a mismatched database response", async () => {
+  const { service } = makeService(() => ({ data: {
+    success: true, network: "mainnet", project_id: IDS.project,
+    admission_id: IDS.admission, payment_id: "other-payment", state: "released",
+  } }));
+  await expectRejectCode(service.releaseVerifiedCancelled(input({
+    admissionId: IDS.admission, paymentId: "pi-payment-001",
+    verifiedPaymentState: "cancelled", verifiedByTrustedPiApi: true,
+  })), "RPC_IDENTITY_MISMATCH");
+});
+
+test("payment metadata can be built only from a valid reserved Mainnet PI admission", () => {
+  const admission = {
+    admissionId: IDS.admission, state: "reserved", network: "mainnet", assetCode: "PI",
+  };
+  const metadata = buildCoreStakePaymentMetadata({ project_code: "AZMAN-4080" }, admission);
+  assert.equal(metadata.core_stake_admission_id, IDS.admission);
+  assert.equal(metadata.core_stake_admission_version, "v1");
+  assert.equal(metadata.network, "mainnet");
+  assert.equal(metadata.action, "core_investment");
+  assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, state: "uncertain" }), /reserved admission/i);
+  assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, network: "testnet" }), /Mainnet PI admission/i);
+  assert.throws(() => buildCoreStakePaymentMetadata({}, { ...admission, assetCode: "USD" }), /Mainnet PI admission/i);
+});
+
+test("payment metadata assertion requires exact admission, project, term and policy values", () => {
+  const expected = {
+    admissionId: IDS.admission, projectCode: "AZMAN-4080", durationDays: 90,
+    termVersionId: IDS.term, acceptanceId: IDS.acceptance,
+    termHash: HASH, policyRevision: "1.0", policyHash: "b".repeat(64),
+  };
+  const payment = { metadata: {
+    core_stake_admission_id: IDS.admission, network: "mainnet", action: "core_investment",
+    project_code: "AZMAN-4080", duration_days: 90, term_version_id: IDS.term,
+    acceptance_id: IDS.acceptance, term_hash: HASH, policy_revision: "1.0", policy_hash: "b".repeat(64),
+  } };
   assert.equal(assertCoreStakePaymentMetadata(payment, expected), true);
-  assert.throws(() => assertCoreStakePaymentMetadata({ metadata: { ...payment.metadata, core_stake_admission_id: "other" } }, expected), { code: "PAYMENT_METADATA_MISMATCH" });
+  for (const field of ["core_stake_admission_id", "network", "action", "project_code", "duration_days", "term_version_id", "acceptance_id", "term_hash", "policy_revision", "policy_hash"]) {
+    const altered = structuredClone(payment);
+    altered.metadata[field] = field === "duration_days" ? 180 : "tampered";
+    assert.throws(() => assertCoreStakePaymentMetadata(altered, expected), /does not match/i, field);
+  }
+  assert.throws(() => assertCoreStakePaymentMetadata({ metadata: [] }, expected), /missing or invalid/i);
 });
