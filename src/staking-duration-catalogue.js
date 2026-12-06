@@ -1,18 +1,31 @@
 "use strict";
 
-// The accepted catalogue is the union of immutable legacy terms and the
-// approved future offer durations. Existing 60/430-day contracts remain valid.
+// Only these six durations are eligible for new Mainnet Core stake offers.
+// Historical contracts using 60 or 430 days remain stored and readable; they
+// are deliberately not part of the new-admission allowlist.
 const SUPPORTED_STAKING_DURATIONS = Object.freeze([
-  30, 60, 90, 180, 365, 430, 730, 1095,
+  30, 90, 180, 365, 730, 1095,
 ]);
 
+// Read/reporting classification only. Never use this list to create a new stake.
+const HISTORICAL_STAKING_DURATIONS = Object.freeze([60, 430]);
+
 const DURATION_SET = new Set(SUPPORTED_STAKING_DURATIONS);
+const HISTORICAL_DURATION_SET = new Set(HISTORICAL_STAKING_DURATIONS);
 
 function isSupportedStakingDuration(value) {
-  return Number.isInteger(Number(value)) && DURATION_SET.has(Number(value));
+  const days = Number(value);
+  return Number.isInteger(days) && DURATION_SET.has(days);
+}
+
+function isHistoricalStakingDuration(value) {
+  const days = Number(value);
+  return Number.isInteger(days) && HISTORICAL_DURATION_SET.has(days);
 }
 
 module.exports = {
   SUPPORTED_STAKING_DURATIONS,
+  HISTORICAL_STAKING_DURATIONS,
   isSupportedStakingDuration,
+  isHistoricalStakingDuration,
 };
