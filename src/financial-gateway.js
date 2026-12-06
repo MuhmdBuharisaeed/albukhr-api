@@ -30,6 +30,7 @@ const {
   getMainnetReceivingWalletPaymentBinding
 } = require("./global-receiving-wallet-payment");
 const { coreLiquidityGatewayRouter } = require("./core-liquidity-gateway");
+const { createCoreStakeAdmissionGatewayRouter } = require("./core-stake-admission-gateway");
 
 const router = express.Router();
 router.use(a2uReconciliationRouter);
@@ -203,6 +204,26 @@ function bindingSettlementMetadata(binding) {
   } : null;
 }
 
+// Admission endpoints and Core payment admission middleware are additive.
+// The middleware passes legacy Core traffic unchanged until the controlled
+// CORE_STAKE_ADMISSION_ENABLED cutover flag is enabled.
+router.use(createCoreStakeAdmissionGatewayRouter({
+  express,
+  supabase,
+  verifiedPiIdentity,
+  getProject,
+  getTreasury,
+  requirePublishedCoreTerm,
+  validateStakingPolicyAcceptance,
+  assertPaymentAcceptanceMetadata,
+  getPayment,
+  verifyCorePayment,
+  positiveAmount,
+  duration,
+  uuidValue,
+  clean,
+}));
+
 router.post("/api/pi-payment-approve", async (req, res) => {
   try {
     const identity = await verifiedPiIdentity(req);
@@ -311,6 +332,15 @@ router.post("/api/pi-payment-complete", async (req, res) => {
     const transactionId = finalPayment.transactionId;
     assertPaymentAcceptanceMetadata(completion, acceptanceId, acceptance);
 
+    const admissionMetadata = req.coreStakeAdmission
+      ? {
+          core_stake_admission_id: req.coreStakeAdmission.admissionId,
+          core_stake_admission_version: "v1",
+          network: MAINNET,
+          action: CORE_ACTION,
+        }
+      : {};
+
     const { data, error } = await supabase.rpc("create_stake_from_completed_payment", {
       p_project_id: project.id,
       p_payment_id: paymentId,
@@ -327,7 +357,8 @@ router.post("/api/pi-payment-complete", async (req, res) => {
         term_hash: acceptance.term_hash, policy_revision: acceptance.policy_revision,
         policy_hash: acceptance.policy_hash, accepted_at_utc: acceptance.accepted_at_utc,
         transaction_id: transactionId, accounting_effect: "core_investment_only",
-        global_receiving_wallet_binding: bindingSettlementMetadata(binding)
+        global_receiving_wallet_binding: bindingSettlementMetadata(binding),
+        ...admissionMetadata,
       }
     });
     if (error) {
