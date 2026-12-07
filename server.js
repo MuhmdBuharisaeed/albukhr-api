@@ -12,6 +12,12 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 
 const { createMainnetApi } = require("./src/mainnet-api");
+const { supabase } = require("./src/supabase-client");
+
+const {
+  createCoreStakeAdmissionOrphanReviewRouter
+} = require("./src/core-stake-admission-orphan-review");
+
 const { financialGatewayRouter } = require("./src/financial-gateway");
 const { walletGatewayRouter } = require("./src/wallet-gateway");
 const {
