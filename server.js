@@ -575,6 +575,29 @@ if (dappServiceV2Enabled) {
   );
 }
 
+/* =========================================================
+   CORE STAKE ADMISSION — ORPHAN REVIEW (READ ONLY)
+========================================================= */
+
+/*
+ * Mainnet-only read-only visibility for uncertain Core admissions
+ * that do not have a persisted Pi payment ID.
+ *
+ * Uses the existing trusted Mainnet Supabase client.
+ *
+ * This route does NOT:
+ * - Release or expire admissions
+ * - Approve or complete Pi payments
+ * - Modify investment or treasury records
+ * - Execute any financial transaction
+ */
+
+app.use(
+  createCoreStakeAdmissionOrphanReviewRouter({
+    express,
+    supabase
+  })
+);
 
 /* =========================================================
    MAINNET FINANCIAL GATEWAY
