@@ -31,6 +31,7 @@ const {
 } = require("./global-receiving-wallet-payment");
 const { coreLiquidityGatewayRouter } = require("./core-liquidity-gateway");
 const { createCoreStakeAdmissionGatewayRouter } = require("./core-stake-admission-gateway");
+const { createCoreStakeAdmissionReconciliationRouter } = require("./core-stake-admission-reconciliation");
 
 const router = express.Router();
 router.use(a2uReconciliationRouter);
@@ -222,6 +223,23 @@ router.use(createCoreStakeAdmissionGatewayRouter({
   duration,
   uuidValue,
   clean,
+}));
+
+// Protected Mainnet-only reconciliation endpoint. Dry-run is the default;
+// execution requires a separate server-side feature flag and API key.
+router.use(createCoreStakeAdmissionReconciliationRouter({
+  express,
+  supabase,
+  getPayment,
+  completePayment,
+  verifyCorePayment,
+  getProject,
+  getTreasury,
+  requirePublishedCoreTerm,
+  validateStakingPolicyAcceptance,
+  assertPaymentAcceptanceMetadata,
+  getMainnetReceivingWalletPaymentBinding,
+  bindingSettlementMetadata,
 }));
 
 router.post("/api/pi-payment-approve", async (req, res) => {
