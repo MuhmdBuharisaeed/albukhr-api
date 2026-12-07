@@ -18,6 +18,7 @@ const TEST_FILES = [
   "test/core-stake-admission-gateway.test.js",
   "test/core-stake-admission-integration-wiring.test.cjs",
   "test/core-stake-admission-gateway-integration.test.cjs",
+  "test/core-stake-admission-reconciliation.test.cjs",
   "test/global-receiving-wallet-registry.test.js",
   "test/global-receiving-wallet-payment.test.js",
   "test/global-receiving-wallet-gateway-contract.test.js",
