@@ -2,6 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {
   createCoreStakeAdmissionOrphanReviewRouter,
   normalizeOrphanReviewCandidate,
@@ -192,4 +194,22 @@ test("RPC failures are returned without leaking database error details", async (
   } finally {
     h.restore();
   }
+});
+
+
+test("server mounts the orphan-review router with the shared Mainnet Supabase client", () => {
+  const serverSource = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
+
+  assert.match(
+    serverSource,
+    /const\s*\{\s*supabase\s*\}\s*=\s*require\(["']\.\/src\/supabase-client["']\)/
+  );
+  assert.match(
+    serverSource,
+    /createCoreStakeAdmissionOrphanReviewRouter\s*\}\s*=\s*require\(["']\.\/src\/core-stake-admission-orphan-review["']\)/
+  );
+  assert.match(
+    serverSource,
+    /app\.use\(\s*createCoreStakeAdmissionOrphanReviewRouter\(\{\s*express,\s*supabase\s*\}\)\s*\)/
+  );
 });
