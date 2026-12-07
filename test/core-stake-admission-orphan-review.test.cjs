@@ -4,6 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const {
   createCoreStakeAdmissionOrphanReviewRouter,
   normalizeOrphanReviewCandidate,
@@ -106,7 +107,8 @@ function request(key = KEY, query = {}) {
 }
 
 function makeHarness({ rows = [candidate()], rpcError = null, detail = candidate(),
-  detailFlags = {}, piPayment = payment(), binding = null, authorizeAdmin = async () => ADMIN_ID } = {}) {
+  detailFlags = {}, piPayment = payment(), binding = null,
+  authorizeAdmin = async () => ADMIN_ID, beginAllowed = true, auditWriteError = false } = {}) {
   const routes = new Map();
   const calls = { rpc: [], schema: 0, getPayment: 0, getBinding: 0, authorizeAdmin: 0 };
   const env = {
@@ -120,7 +122,7 @@ function makeHarness({ rows = [candidate()], rpcError = null, detail = candidate
     Router() {
       return {
         get(path, handler) { routes.set(`GET ${path}`, handler); },
-        post(path, handler) { routes.set(`POST ${path}`, handler); },
+        post(path, ...handlers) { routes.set(`POST ${path}`, handlers); },
       };
     },
   };
@@ -150,6 +152,21 @@ function makeHarness({ rows = [candidate()], rpcError = null, detail = candidate
           if (name === "is_core_stake_admission_orphan_review_super_admin_v1") {
             return { data: true, error: null };
           }
+          if (name === "begin_core_stake_admission_orphan_payment_verification_v1") {
+            assert.equal(args.p_admin_user_id, ADMIN_ID);
+            return { data: {
+              success: true,
+              network: "mainnet",
+              allowed: beginAllowed,
+              attempt_limit: 5,
+              window_seconds: 900,
+              retry_after_seconds: beginAllowed ? 0 : 420,
+            }, error: null };
+          }
+          if (name === "record_core_stake_admission_orphan_payment_result_v1") {
+            if (auditWriteError) return { data: null, error: { message: "private audit write detail" } };
+            return { data: { success: true, network: "mainnet", recorded: true, request_id: args.p_request_id }, error: null };
+          }
           throw new Error(`Unexpected RPC ${name}`);
         },
       };
@@ -178,6 +195,24 @@ function makeHarness({ rows = [candidate()], rpcError = null, detail = candidate
     }
   }
   return { routes, calls, restore };
+}
+
+async function invokePost(harness, req, res) {
+  const handlers = harness.routes.get("POST /api/core-stake-admission/orphan-review/verify-payment");
+  assert.ok(Array.isArray(handlers), "verification route middleware chain must be registered");
+  let index = 0;
+  async function dispatch() {
+    if (index >= handlers.length) return;
+    const handler = handlers[index++];
+    let nextPromise = null;
+    const next = () => {
+      nextPromise = dispatch();
+      return nextPromise;
+    };
+    await handler(req, res, next);
+    if (nextPromise) await nextPromise;
+  }
+  await dispatch();
 }
 
 function validBinding(overrides = {}) {
@@ -332,7 +367,7 @@ test("AAL2 Super Admin can verify a payment reference without attaching it", asy
     const req = request();
     req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
     const res = resRecorder();
-    await h.routes.get("POST /api/core-stake-admission/orphan-review/verify-payment")(req, res);
+    await invokePost(h, req, res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.success, true);
     assert.equal(res.body.mode, "read_only_verification");
@@ -342,7 +377,83 @@ test("AAL2 Super Admin can verify a payment reference without attaching it", asy
     assert.equal(h.calls.authorizeAdmin, 1);
     assert.equal(h.calls.getPayment, 1);
     assert.equal(h.calls.getBinding, 1);
-    assert.deepEqual(h.calls.rpc.map((x) => x.name), ["get_core_stake_admission_orphan_review_candidate_v1"]);
+    assert.deepEqual(h.calls.rpc.map((x) => x.name), [
+      "begin_core_stake_admission_orphan_payment_verification_v1",
+      "get_core_stake_admission_orphan_review_candidate_v1",
+      "record_core_stake_admission_orphan_payment_result_v1",
+    ]);
+    const startAudit = h.calls.rpc[0].args;
+    const finishAudit = h.calls.rpc[2].args;
+    const expectedFingerprint = crypto.createHash("sha256").update("pi-payment-exact-1", "utf8").digest("hex");
+    assert.equal(startAudit.p_payment_id_sha256, expectedFingerprint);
+    assert.equal(finishAudit.p_payment_id_sha256, expectedFingerprint);
+    assert.equal(finishAudit.p_success, true);
+    assert.equal(finishAudit.p_outcome_code, "PAYMENT_VERIFIED_READ_ONLY");
+    assert.equal(JSON.stringify([startAudit, finishAudit]).includes("pi-payment-exact-1"), false);
+    assert.equal(res.body.audit.recorded, true);
+    assert.equal(res.body.audit.request_id, startAudit.p_request_id);
+  } finally {
+    h.restore();
+  }
+});
+
+test("the DB-backed Super Admin rate limit blocks the sixth attempt before any admission or Pi lookup", async () => {
+  const h = makeHarness({ beginAllowed: false, binding: validBinding() });
+  try {
+    const req = request();
+    req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
+    const res = resRecorder();
+    await invokePost(h, req, res);
+    assert.equal(res.statusCode, 429);
+    assert.equal(res.body.code, "CORE_ORPHAN_VERIFICATION_RATE_LIMITED");
+    assert.equal(res.body.retry_after_seconds, 420);
+    assert.equal(h.calls.getPayment, 0);
+    assert.equal(h.calls.getBinding, 0);
+    assert.deepEqual(h.calls.rpc.map((x) => x.name), [
+      "begin_core_stake_admission_orphan_payment_verification_v1",
+    ]);
+  } finally {
+    h.restore();
+  }
+});
+
+test("failed Pi identity verification is recorded with a hashed payment reference", async () => {
+  const h = makeHarness({
+    piPayment: payment({ user_uid: "different-pi-uid" }),
+    binding: validBinding(),
+  });
+  try {
+    const req = request();
+    req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
+    const res = resRecorder();
+    await invokePost(h, req, res);
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.code, "PI_PAYMENT_IDENTITY_MISMATCH");
+    const resultAudit = h.calls.rpc.find((x) => x.name === "record_core_stake_admission_orphan_payment_result_v1");
+    assert.ok(resultAudit);
+    assert.equal(resultAudit.args.p_success, false);
+    assert.equal(resultAudit.args.p_outcome_code, "PI_PAYMENT_IDENTITY_MISMATCH");
+    assert.equal(resultAudit.args.p_payment_id_sha256,
+      crypto.createHash("sha256").update("pi-payment-exact-1", "utf8").digest("hex"));
+    assert.equal(JSON.stringify(resultAudit.args).includes("pi-payment-exact-1"), false);
+  } finally {
+    h.restore();
+  }
+});
+
+test("a positive payment check fails closed when the final audit event cannot be persisted", async () => {
+  const h = makeHarness({ binding: validBinding(), auditWriteError: true });
+  try {
+    const req = request();
+    req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
+    const res = resRecorder();
+    await invokePost(h, req, res);
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.body.code, "ORPHAN_REVIEW_AUDIT_FAILED");
+    assert.equal(h.calls.getPayment, 1);
+    assert.equal(h.calls.getBinding, 1);
+    assert.equal(res.body.success, false);
+    assert.equal(res.body.reference_attached, undefined);
   } finally {
     h.restore();
   }
@@ -354,7 +465,7 @@ test("already-used payment IDs are rejected before contacting Pi", async () => {
     const req = request();
     req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
     const res = resRecorder();
-    await h.routes.get("POST /api/core-stake-admission/orphan-review/verify-payment")(req, res);
+    await invokePost(h, req, res);
     assert.equal(res.statusCode, 409);
     assert.equal(res.body.code, "PI_PAYMENT_ALREADY_RECORDED");
     assert.equal(h.calls.getPayment, 0);
@@ -370,7 +481,7 @@ test("unmatched receiving-wallet binding prevents a positive verification result
     const req = request();
     req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
     const res = resRecorder();
-    await h.routes.get("POST /api/core-stake-admission/orphan-review/verify-payment")(req, res);
+    await invokePost(h, req, res);
     assert.equal(res.statusCode, 409);
     assert.equal(res.body.code, "MAINNET_WALLET_BINDING_REQUIRED");
     assert.equal(res.body.success, false);
@@ -386,10 +497,11 @@ test("verification route is disabled before Admin or Pi access when the feature 
     const req = request();
     req.body = { admission_id: IDS.admission, payment_id: "pi-payment-exact-1" };
     const res = resRecorder();
-    await h.routes.get("POST /api/core-stake-admission/orphan-review/verify-payment")(req, res);
+    await invokePost(h, req, res);
     assert.equal(res.statusCode, 503);
     assert.equal(h.calls.authorizeAdmin, 0);
     assert.equal(h.calls.getPayment, 0);
+    assert.equal(h.calls.rpc.length, 0);
   } finally {
     h.restore();
   }
@@ -424,6 +536,31 @@ test("Super Admin authorization requires verified token, AAL2 and the trusted ac
 
   db.auth.mfa.getAuthenticatorAssuranceLevel = async () => ({ data: { currentLevel: "aal1" }, error: null });
   await assert.rejects(() => authorizeSuperAdmin(db, request()), (error) => error.code === "ADMIN_AAL2_REQUIRED");
+});
+
+test("rate-and-audit migration is private, serialized, and does not mutate financial records", () => {
+  const migrationPath = path.join(
+    __dirname,
+    "..",
+    "migrations",
+    "20261207150000_mainnet_core_orphan_payment_verification_rate_audit_v1.sql"
+  );
+  assert.ok(fs.existsSync(migrationPath), "rate-and-audit migration must ship with the API changes");
+  const migration = fs.readFileSync(migrationPath, "utf8");
+  assert.match(migration, /pg_advisory_xact_lock/i);
+  assert.match(migration, /interval '15 minutes'/i);
+  assert.match(migration, /v_recent_count >= 5/i);
+  assert.match(migration, /SECURITY DEFINER/i);
+  assert.match(migration, /SET search_path TO ''/i);
+  assert.match(migration, /auth\.jwt\(\)->>'role'.*service_role/is);
+  assert.match(migration, /REVOKE ALL ON FUNCTION[\s\S]*FROM PUBLIC, anon, authenticated, service_role/i);
+  assert.match(migration, /GRANT EXECUTE ON FUNCTION[\s\S]*TO service_role, postgres/i);
+  assert.match(migration, /payment_id_sha256/);
+  assert.doesNotMatch(
+    migration,
+    /(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:albukhr_security\.)?core_stake_admissions|(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+public\.(?:core_investment_payments|stakes|project_treasury|global_treasury)/i
+  );
+  assert.ok("record_core_stake_admission_orphan_payment_result_v1".length <= 63);
 });
 
 test("server mounts the orphan-review router with the shared Mainnet Supabase client", (t) => {
