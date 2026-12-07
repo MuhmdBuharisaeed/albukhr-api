@@ -7,6 +7,8 @@ const SECURITY_SCHEMA = "albukhr_security";
 const LIST_RPC = "list_core_stake_admission_orphan_review_candidates_v1";
 const DETAIL_RPC = "get_core_stake_admission_orphan_review_candidate_v1";
 const ADMIN_RPC = "is_core_stake_admission_orphan_review_super_admin_v1";
+const BEGIN_VERIFY_RPC = "begin_core_stake_admission_orphan_payment_verification_v1";
+const FINISH_VERIFY_RPC = "record_core_stake_admission_orphan_payment_result_v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DECIMAL = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const DURATIONS = new Set([30, 90, 180, 365, 730, 1095]);
@@ -390,7 +392,7 @@ function createCoreStakeAdmissionOrphanReviewRouter(deps) {
     }
   });
 
-  router.post("/api/core-stake-admission/orphan-review/verify-payment", async (req, res) => {
+  const verificationFeatureGate = (req, res, next) => {
     const enabled = String(process.env.CORE_STAKE_ADMISSION_RECONCILIATION_ENABLED || "")
       .trim().toLowerCase() === "true";
     if (!enabled) {
@@ -401,96 +403,235 @@ function createCoreStakeAdmissionOrphanReviewRouter(deps) {
         error: "Mainnet Core orphan admission review is not enabled on this API deployment.",
       });
     }
+    return next();
+  };
 
+  // This middleware authenticates the Super Admin, then atomically reserves
+  // one of five verification attempts per administrator in a rolling
+  // 15-minute window. The private SQL RPC writes the STARTED audit event and
+  // applies the limit under an advisory transaction lock, across API instances.
+  const authorizeAndBeginVerification = async (req, res, next) => {
     try {
-      await authorizeAdmin(supabase, req);
-      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
-      const admissionId = requiredUuid(body.admission_id, "admission_id");
-      const paymentId = requiredText(body.payment_id, "payment_id", 200);
+      const adminUserId = requiredUuid(
+        await authorizeAdmin(supabase, req),
+        "admin_user_id"
+      );
+      const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? req.body
+        : {};
+      const rawAdmissionId = String(body.admission_id ?? "").trim();
+      const admissionId = UUID.test(rawAdmissionId) ? rawAdmissionId.toLowerCase() : null;
+      const rawPaymentId = String(body.payment_id ?? "").trim();
+      const paymentIdSha256 = rawPaymentId && rawPaymentId.length <= 200
+        ? crypto.createHash("sha256").update(rawPaymentId, "utf8").digest("hex")
+        : null;
+      const requestId = crypto.randomUUID();
 
       const scoped = supabase.schema(SECURITY_SCHEMA);
-      const { data, error } = await scoped.rpc(DETAIL_RPC, {
+      if (!scoped || typeof scoped.rpc !== "function") {
+        throw httpError(503, "ORPHAN_REVIEW_RATE_LIMIT_UNAVAILABLE", "Mainnet orphan verification rate limiting is unavailable.");
+      }
+
+      const { data, error } = await scoped.rpc(BEGIN_VERIFY_RPC, {
+        p_admin_user_id: adminUserId,
         p_admission_id: admissionId,
-        p_payment_id: paymentId,
+        p_payment_id_sha256: paymentIdSha256,
+        p_request_id: requestId,
       });
       if (error) {
-        throw httpError(503, "ORPHAN_REVIEW_DETAIL_FAILED", "Mainnet orphan admission detail lookup failed.");
+        throw httpError(503, "ORPHAN_REVIEW_RATE_LIMIT_UNAVAILABLE", "Mainnet orphan verification rate limiting is unavailable.");
       }
       if (!data || typeof data !== "object" || Array.isArray(data) ||
-          data.success !== true || String(data.network || "").toLowerCase() !== MAINNET) {
-        throw httpError(502, "ORPHAN_REVIEW_DETAIL_INVALID", "Mainnet orphan admission detail lookup returned an invalid response.");
-      }
-      if (!data.candidate) {
-        throw httpError(404, "ORPHAN_ADMISSION_NOT_FOUND", "The specified open Mainnet Core orphan admission was not found.");
-      }
-      const candidate = normalizeVerificationCandidate(data.candidate);
-      if (candidate.admission_id !== admissionId) {
-        throw httpError(502, "ORPHAN_REVIEW_DETAIL_MISMATCH", "The admission detail response did not match the requested admission.");
-      }
-      if (data.payment_id_already_bound === true || data.core_payment_record_exists === true) {
-        throw httpError(409, "PI_PAYMENT_ALREADY_RECORDED", "This Pi payment ID is already associated with an admission or Core payment record; manual investigation is required.");
+          data.success !== true || String(data.network || "").toLowerCase() !== MAINNET ||
+          typeof data.allowed !== "boolean") {
+        throw httpError(502, "ORPHAN_REVIEW_RATE_LIMIT_INVALID", "Mainnet orphan verification rate limiting returned an invalid response.");
       }
 
-      let payment;
-      try {
-        payment = await getPayment(paymentId);
-      } catch (error) {
-        const upstreamStatus = Number(error?.status);
-        if (upstreamStatus === 404) {
-          throw httpError(404, "PI_PAYMENT_NOT_FOUND", "Pi Platform could not find the supplied payment ID.");
-        }
-        throw httpError(503, "PI_PAYMENT_LOOKUP_FAILED", "Pi Platform payment verification is temporarily unavailable.");
+      if (!data.allowed) {
+        const retryAfter = Math.max(1, Math.min(900, Number(data.retry_after_seconds) || 900));
+        if (typeof res.set === "function") res.set("Retry-After", String(retryAfter));
+        return res.status(429).json({
+          success: false,
+          network: MAINNET,
+          code: "CORE_ORPHAN_VERIFICATION_RATE_LIMITED",
+          retry_after_seconds: retryAfter,
+          error: "The Mainnet Core payment verification limit has been reached. Try again after the stated interval.",
+        });
       }
 
-      const verifiedPayment = validatePiPayment(payment, candidate, paymentId);
-      const binding = await getPaymentBinding(supabase, {
-        paymentId,
-        projectType: "core",
-        projectId: candidate.project_id,
-        payerPiUid: candidate.payer_pi_uid,
-        amount: Number(candidate.amount),
-        action: "core_investment",
+      req.coreOrphanVerificationAttempt = Object.freeze({
+        adminUserId,
+        admissionId,
+        paymentIdSha256,
+        requestId,
       });
-      const verifiedBinding = normalizeBinding(binding, verifiedPayment);
-      if (String(binding.projectId).toLowerCase() !== candidate.project_id) {
-        throw httpError(409, "MAINNET_WALLET_BINDING_PROJECT_MISMATCH", "The immutable receiving-wallet binding belongs to a different Core project.");
-      }
-
-      return res.status(200).json({
-        success: true,
-        network: MAINNET,
-        mode: "read_only_verification",
-        reference_attached: false,
-        admission: {
-          admission_id: candidate.admission_id,
-          project_id: candidate.project_id,
-          project_code: candidate.project_code,
-          payer_pi_uid: candidate.payer_pi_uid,
-          amount: candidate.amount,
-          duration_days: candidate.duration_days,
-          state: candidate.state,
-        },
-        payment: verifiedPayment,
-        receiving_wallet_binding: verifiedBinding,
-        next_step: "A separate, explicitly authorized action is required to append this verified payment reference to the orphan admission.",
-      });
+      return next();
     } catch (error) {
       const status = Number(error?.status) || 503;
       if (status >= 500) {
-        console.error("[ALBUKHR API] Core orphan payment verification failed", {
-          code: error?.code || "CORE_ORPHAN_PAYMENT_VERIFICATION_FAILED",
+        console.error("[ALBUKHR API] Core orphan verification admission failed", {
+          code: error?.code || "ORPHAN_REVIEW_RATE_LIMIT_UNAVAILABLE",
         });
       }
       return res.status(status).json({
         success: false,
         network: MAINNET,
-        code: error?.code || "CORE_ORPHAN_PAYMENT_VERIFICATION_FAILED",
+        code: error?.code || "ORPHAN_REVIEW_RATE_LIMIT_UNAVAILABLE",
         error: status >= 500
-          ? "Mainnet Core orphan payment verification could not be completed."
+          ? "Mainnet Core orphan payment verification is temporarily unavailable."
           : String(error.message || "The orphan payment verification request was rejected."),
       });
     }
-  });
+  };
+
+  router.post(
+    "/api/core-stake-admission/orphan-review/verify-payment",
+    verificationFeatureGate,
+    authorizeAndBeginVerification,
+    async (req, res) => {
+      const attempt = req.coreOrphanVerificationAttempt;
+      let auditResultAttempted = false;
+
+      const recordResult = async (success, outcomeCode) => {
+        const { data, error } = await supabase.schema(SECURITY_SCHEMA).rpc(FINISH_VERIFY_RPC, {
+          p_admin_user_id: attempt.adminUserId,
+          p_admission_id: attempt.admissionId,
+          p_payment_id_sha256: attempt.paymentIdSha256,
+          p_request_id: attempt.requestId,
+          p_outcome_code: outcomeCode,
+          p_success: success,
+        });
+        if (error || !data || typeof data !== "object" || data.success !== true ||
+            String(data.network || "").toLowerCase() !== MAINNET) {
+          throw httpError(503, "ORPHAN_REVIEW_AUDIT_FAILED", "The Mainnet orphan verification audit result could not be recorded.");
+        }
+      };
+
+      try {
+        const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+        const admissionId = requiredUuid(body.admission_id, "admission_id");
+        const paymentId = requiredText(body.payment_id, "payment_id", 200);
+
+        if (attempt.admissionId !== admissionId || !attempt.paymentIdSha256) {
+          throw httpError(400, "ORPHAN_REVIEW_ATTEMPT_BINDING_INVALID", "The verification request did not match its audited attempt context.");
+        }
+
+        const scoped = supabase.schema(SECURITY_SCHEMA);
+        const { data, error } = await scoped.rpc(DETAIL_RPC, {
+          p_admission_id: admissionId,
+          p_payment_id: paymentId,
+        });
+        if (error) {
+          throw httpError(503, "ORPHAN_REVIEW_DETAIL_FAILED", "Mainnet orphan admission detail lookup failed.");
+        }
+        if (!data || typeof data !== "object" || Array.isArray(data) ||
+            data.success !== true || String(data.network || "").toLowerCase() !== MAINNET) {
+          throw httpError(502, "ORPHAN_REVIEW_DETAIL_INVALID", "Mainnet orphan admission detail lookup returned an invalid response.");
+        }
+        if (!data.candidate) {
+          throw httpError(404, "ORPHAN_ADMISSION_NOT_FOUND", "The specified open Mainnet Core orphan admission was not found.");
+        }
+        const candidate = normalizeVerificationCandidate(data.candidate);
+        if (candidate.admission_id !== admissionId) {
+          throw httpError(502, "ORPHAN_REVIEW_DETAIL_MISMATCH", "The admission detail response did not match the requested admission.");
+        }
+        if (data.payment_id_already_bound === true || data.core_payment_record_exists === true) {
+          throw httpError(409, "PI_PAYMENT_ALREADY_RECORDED", "This Pi payment ID is already associated with an admission or Core payment record; manual investigation is required.");
+        }
+
+        let payment;
+        try {
+          payment = await getPayment(paymentId);
+        } catch (error) {
+          const upstreamStatus = Number(error?.status);
+          if (upstreamStatus === 404) {
+            throw httpError(404, "PI_PAYMENT_NOT_FOUND", "Pi Platform could not find the supplied payment ID.");
+          }
+          throw httpError(503, "PI_PAYMENT_LOOKUP_FAILED", "Pi Platform payment verification is temporarily unavailable.");
+        }
+
+        const verifiedPayment = validatePiPayment(payment, candidate, paymentId);
+        const binding = await getPaymentBinding(supabase, {
+          paymentId,
+          projectType: "core",
+          projectId: candidate.project_id,
+          payerPiUid: candidate.payer_pi_uid,
+          amount: Number(candidate.amount),
+          action: "core_investment",
+        });
+        const verifiedBinding = normalizeBinding(binding, verifiedPayment);
+        if (String(binding.projectId).toLowerCase() !== candidate.project_id) {
+          throw httpError(409, "MAINNET_WALLET_BINDING_PROJECT_MISMATCH", "The immutable receiving-wallet binding belongs to a different Core project.");
+        }
+
+        auditResultAttempted = true;
+        await recordResult(true, "PAYMENT_VERIFIED_READ_ONLY");
+
+        return res.status(200).json({
+          success: true,
+          network: MAINNET,
+          mode: "read_only_verification",
+          reference_attached: false,
+          audit: {
+            recorded: true,
+            request_id: attempt.requestId,
+          },
+          admission: {
+            admission_id: candidate.admission_id,
+            project_id: candidate.project_id,
+            project_code: candidate.project_code,
+            payer_pi_uid: candidate.payer_pi_uid,
+            amount: candidate.amount,
+            duration_days: candidate.duration_days,
+            state: candidate.state,
+          },
+          payment: verifiedPayment,
+          receiving_wallet_binding: verifiedBinding,
+          next_step: "A separate, explicitly authorized action is required to append this verified payment reference to the orphan admission.",
+        });
+      } catch (error) {
+        const originalStatus = Number(error?.status) || 503;
+        const originalCode = /^[A-Z0-9_]{2,64}$/.test(String(error?.code || ""))
+          ? String(error.code)
+          : "CORE_ORPHAN_PAYMENT_VERIFICATION_FAILED";
+
+        if (!auditResultAttempted) {
+          auditResultAttempted = true;
+          try {
+            await recordResult(false, originalCode);
+          } catch (auditError) {
+            console.error("[ALBUKHR API] Core orphan verification audit write failed", {
+              code: auditError?.code || "ORPHAN_REVIEW_AUDIT_FAILED",
+              request_id: attempt.requestId,
+            });
+            return res.status(503).json({
+              success: false,
+              network: MAINNET,
+              code: "ORPHAN_REVIEW_AUDIT_FAILED",
+              request_id: attempt.requestId,
+              error: "The verification attempt was recorded as started, but its final audit result could not be saved. No payment or admission change was made.",
+            });
+          }
+        }
+
+        if (originalStatus >= 500) {
+          console.error("[ALBUKHR API] Core orphan payment verification failed", {
+            code: originalCode,
+            request_id: attempt.requestId,
+          });
+        }
+        return res.status(originalStatus).json({
+          success: false,
+          network: MAINNET,
+          code: originalCode,
+          request_id: attempt.requestId,
+          error: originalStatus >= 500
+            ? "Mainnet Core orphan payment verification could not be completed."
+            : String(error.message || "The orphan payment verification request was rejected."),
+        });
+      }
+    }
+  );
 
   return router;
 }
