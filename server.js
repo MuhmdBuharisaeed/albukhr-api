@@ -53,6 +53,10 @@ const {
   projectUpdatesGatewayRouter
 } = require("./src/project-updates-gateway");
 
+const {
+  createCoreDisclosureGatewayRouter
+} = require("./src/core-disclosure-gateway");
+
 /*
  * Stage 6G — read-only moderation audit history.
  * The route has its own server-side Supabase JWT + AAL2 verification,
