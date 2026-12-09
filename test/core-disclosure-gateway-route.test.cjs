@@ -18,7 +18,7 @@ function samplePdf() {
   return Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n", "ascii");
 }
 
-function fixture({ assurance = "aal2", rpcResult = null, rpcError = null, principal = null } = {}) {
+function fixture({ assurance = "aal2", rpcResult = null, rpcError = null, rpcThrows = null, principal = null } = {}) {
   const state = { uploads: [], removals: [], rpcCalls: [], headers: {} };
   let routeHandler = null;
   const express = {
@@ -52,6 +52,7 @@ function fixture({ assurance = "aal2", rpcResult = null, rpcError = null, princi
       return {
         async rpc(name, args) {
           state.rpcCalls.push({ name, args });
+          if (rpcThrows) throw rpcThrows;
           return {
             data: rpcResult || {
               success: true,
@@ -147,15 +148,35 @@ test("rejects an AAL1 principal before storage upload", async () => {
   assert.equal(f.state.rpcCalls.length, 0);
 });
 
-test("removes a private upload when the trusted registration RPC rejects it", async () => {
+test("removes a private upload when the trusted registration RPC returns a definite SQL rejection", async () => {
   const f = fixture({ rpcError: { code: "42501" } });
   const response = await f.request();
   assert.equal(response.statusCode, 403);
+  assert.equal(response.payload.code, "DOCUMENT_REGISTRATION_REJECTED");
   assert.equal(f.state.uploads.length, 1);
   assert.deepEqual(f.state.removals, [f.state.uploads[0].path]);
 });
 
-test("removes the duplicate object when an idempotency request replays an existing record", async () => {
+test("retains the private PDF when the registration RPC transport fails with an uncertain outcome", async () => {
+  const f = fixture({ rpcThrows: new Error("socket closed after request dispatch") });
+  const response = await f.request();
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.payload.code, "DOCUMENT_REGISTRATION_UNCERTAIN");
+  assert.equal(f.state.uploads.length, 1);
+  assert.equal(f.state.rpcCalls.length, 1);
+  assert.deepEqual(f.state.removals, []);
+});
+
+test("retains the private PDF when the RPC response cannot confirm whether registration committed", async () => {
+  const f = fixture({ rpcResult: { success: false } });
+  const response = await f.request();
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.payload.code, "DOCUMENT_REGISTRATION_UNCONFIRMED");
+  assert.equal(f.state.uploads.length, 1);
+  assert.deepEqual(f.state.removals, []);
+});
+
+test("removes the duplicate object when a later idempotency request replays an existing record", async () => {
   const f = fixture({
     rpcResult: {
       success: true,
