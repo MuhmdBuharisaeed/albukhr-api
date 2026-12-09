@@ -256,6 +256,14 @@ app.use(
   })
 );
 
+/* =========================================================
+   CORE DISCLOSURE / CONSENT SERVER-VERIFIED GATEWAY
+========================================================= */
+
+app.use(
+  "/api/core-projects",
+  createCoreDisclosureGatewayRouter({ express, supabase })
+);
 
 /* =========================================================
    ROOT
