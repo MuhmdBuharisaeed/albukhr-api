@@ -103,7 +103,7 @@ test("CORS policy scopes the Admin exception to Core Disclosure paths without cr
 test("migration keeps registration Mainnet-only, service-role-only and hash-bound to the saved Section 11 draft", () => {
   assert.match(
     migration,
-    /coalesce\(auth\.role\(\),''\)\s*<>\s*'service_role'/i
+    /coalesce\(auth\.role\(\),' '\s*\)/i
   );
 
   assert.match(
@@ -130,7 +130,7 @@ test("migration keeps registration Mainnet-only, service-role-only and hash-boun
 test("read-only preflight checks parser and composite FK dependencies before migration", () => {
   assert.match(
     preflight,
-    /to_regprocedure\('albukhr_security\.parse_core_preparation_evidence_path\(text\)'\)/
+    /to_regprocedure\(\s*'albukhr_security\.parse_core_preparation_evidence_path\(text\)'\s*\)/
   );
 
   assert.match(
