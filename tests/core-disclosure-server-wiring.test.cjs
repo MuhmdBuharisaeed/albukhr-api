@@ -7,16 +7,41 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
-const server = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
-const corsPolicy = fs.readFileSync(path.join(ROOT, "src/admin-cors-policy.js"), "utf8");
+
+const server = fs.readFileSync(
+  path.join(ROOT, "server.js"),
+  "utf8"
+);
+
+const corsPolicy = fs.readFileSync(
+  path.join(ROOT, "src/admin-cors-policy.js"),
+  "utf8"
+);
+
 const migration = fs.readFileSync(
-  path.join(ROOT, "database/migrations/20261209062500_core_project_disclosure_server_verification_v1.sql"),
+  path.join(
+    ROOT,
+    "database/migrations/20261209062500_core_project_disclosure_server_verification_v1.sql"
+  ),
   "utf8"
 );
+
 const preflight = fs.readFileSync(
-  path.join(ROOT, "database/mainnet_core_disclosure_gate_preflight.sql"),
+  path.join(
+    ROOT,
+    "database/mainnet_core_disclosure_gate_preflight.sql"
+  ),
   "utf8"
 );
+
+// Normalize SQL whitespace so formatting and line breaks do not
+// cause false-negative static contract checks.
+function normalizeSql(source) {
+  return source.replace(/\s+/g, " ").trim();
+}
+
+const normalizedMigration = normalizeSql(migration);
+const normalizedPreflight = normalizeSql(preflight);
 
 test("server imports and mounts the Core Disclosure gateway once", () => {
   assert.match(
@@ -40,8 +65,7 @@ test("raw PDF parser is mounted before express.json and matches the upload route
     '"/api/core-projects/:projectId/preparation/:sectionVersionId/disclosure-documents"'
   );
 
-  // Match the actual JSON middleware registration, not comments mentioning
-  // express.json() earlier in server.js.
+  // Match the actual JSON middleware registration, not comments.
   const jsonMatch = server.match(/app\.use\(\s*express\.json\(/);
   const jsonIndex = jsonMatch ? jsonMatch.index : -1;
 
@@ -102,60 +126,60 @@ test("CORS policy scopes the Admin exception to Core Disclosure paths without cr
 
 test("migration keeps registration Mainnet-only, service-role-only and hash-bound to the saved Section 11 draft", () => {
   assert.match(
-    migration,
-    /coalesce\(auth\.role\(\),' '\s*\)/i
+    normalizedMigration,
+    /coalesce\(auth\.role\(\),''\)\s*<>\s*'service_role'/i
   );
 
   assert.match(
-    migration,
+    normalizedMigration,
     /lower\(pg_catalog\.btrim\(p\.network\)\)='mainnet'/i
   );
 
   assert.match(
-    migration,
+    normalizedMigration,
     /v_expected_hash\s+IS DISTINCT FROM\s+p_content_sha256/i
   );
 
   assert.match(
-    migration,
+    normalizedMigration,
     /REVOKE ALL ON FUNCTION[\s\S]*FROM PUBLIC, anon, authenticated/i
   );
 
   assert.match(
-    migration,
+    normalizedMigration,
     /GRANT EXECUTE ON FUNCTION[\s\S]*TO service_role/i
   );
 });
 
 test("read-only preflight checks parser and composite FK dependencies before migration", () => {
   assert.match(
-    preflight,
+    normalizedPreflight,
     /to_regprocedure\(\s*'albukhr_security\.parse_core_preparation_evidence_path\(text\)'\s*\)/
   );
 
   assert.match(
-    preflight,
+    normalizedPreflight,
     /composite_section_version_project_key_exists/
   );
 
-  // Allow whitespace and line breaks in the SQL expression.
   assert.match(
-    preflight,
+    normalizedPreflight,
     /pg_catalog\.strpos\(\s*pg_catalog\.pg_get_indexdef\(i\.indexrelid\),\s*'\(id, project_id\)'\s*\)\s*>\s*0/
   );
 
   assert.match(
-    preflight,
+    normalizedPreflight,
     /core_project_preparation_evidence/
   );
 
   assert.match(
-    preflight,
+    normalizedPreflight,
     /core_project_preparation_events/
   );
 
+  // The preflight file must remain read-only.
   assert.doesNotMatch(
-    preflight,
+    normalizedPreflight,
     /\b(ALTER|INSERT|UPDATE|DELETE|DROP|CREATE|GRANT|REVOKE)\s+/i
   );
 });
