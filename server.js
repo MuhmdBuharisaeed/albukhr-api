@@ -148,6 +148,9 @@ app.use(
           "X-API-Key",
           "X-File-Name",
           "X-Albukhr-Auth-Provider"
+          "Idempotency-Key",
+"X-Document-Type",
+"X-Document-Name"
         ],
         preflightContinue: false,
         optionsSuccessStatus: 204
@@ -177,6 +180,9 @@ app.use(
         "X-API-Key",
         "X-File-Name",
         "X-Albukhr-Auth-Provider"
+        "Idempotency-Key",
+"X-Document-Type",
+"X-Document-Name"
       ],
       preflightContinue: false,
       optionsSuccessStatus: 204
