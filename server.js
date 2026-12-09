@@ -143,15 +143,15 @@ app.use(
           "OPTIONS"
         ],
         allowedHeaders: [
-          "Content-Type",
-          "Authorization",
-          "X-API-Key",
-          "X-File-Name",
-          "X-Albukhr-Auth-Provider"
-          "Idempotency-Key",
-"X-Document-Type",
-"X-Document-Name"
-        ],
+  "Content-Type",
+  "Authorization",
+  "X-API-Key",
+  "X-File-Name",
+  "X-Albukhr-Auth-Provider",
+  "Idempotency-Key",
+  "X-Document-Type",
+  "X-Document-Name"
+],
         preflightContinue: false,
         optionsSuccessStatus: 204
       });
@@ -175,15 +175,15 @@ app.use(
         "OPTIONS"
       ],
       allowedHeaders: [
-        "Content-Type",
-        "Authorization",
-        "X-API-Key",
-        "X-File-Name",
-        "X-Albukhr-Auth-Provider"
-        "Idempotency-Key",
-"X-Document-Type",
-"X-Document-Name"
-      ],
+  "Content-Type",
+  "Authorization",
+  "X-API-Key",
+  "X-File-Name",
+  "X-Albukhr-Auth-Provider",
+  "Idempotency-Key",
+  "X-Document-Type",
+  "X-Document-Name"
+],
       preflightContinue: false,
       optionsSuccessStatus: 204
     });
