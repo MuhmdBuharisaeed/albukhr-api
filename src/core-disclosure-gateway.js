@@ -179,6 +179,7 @@ function createCoreDisclosureGatewayRouter(dependencies = {}) {
   router.post("/:projectId/preparation/:sectionVersionId/disclosure-documents", async (req, res) => {
     noStore(res);
     let uploadedPath = null;
+    let registrationAttempted = false;
     try {
       const projectId = requireUuid(req.params.projectId, "Project ID");
       const sectionVersionId = requireUuid(req.params.sectionVersionId, "Preparation version ID");
@@ -214,21 +215,42 @@ function createCoreDisclosureGatewayRouter(dependencies = {}) {
         throw gatewayError(503, "PRIVATE_STORAGE_UPLOAD_FAILED", "The private Core evidence upload could not be completed.");
       }
 
-      const registered = await db.schema("albukhr_security").rpc("register_core_project_disclosure_verified_v1", {
-        p_project_id: projectId,
-        p_preparation_section_version_id: sectionVersionId,
-        p_disclosure_type: type,
-        p_display_name: name,
-        p_storage_path: uploadedPath,
-        p_content_sha256: digest,
-        p_mime_type: "application/pdf",
-        p_file_size_bytes: bytes.length,
-        p_prepared_by: principal.principal_id,
-        p_assurance_level: "aal2",
-        p_request_id: requestId
-      });
+      // Once the RPC call starts, a transport failure is an uncertain outcome:
+      // Postgres may have committed even if the API never receives the response.
+      // Never delete the PDF in that case, because the immutable registry may
+      // already reference it. Definite SQL errors are safe to clean up.
+      registrationAttempted = true;
+      let registered;
+      try {
+        registered = await db.schema("albukhr_security").rpc("register_core_project_disclosure_verified_v1", {
+          p_project_id: projectId,
+          p_preparation_section_version_id: sectionVersionId,
+          p_disclosure_type: type,
+          p_display_name: name,
+          p_storage_path: uploadedPath,
+          p_content_sha256: digest,
+          p_mime_type: "application/pdf",
+          p_file_size_bytes: bytes.length,
+          p_prepared_by: principal.principal_id,
+          p_assurance_level: "aal2",
+          p_request_id: requestId
+        });
+      } catch (_) {
+        console.error("[CORE DISCLOSURE GATEWAY] Registration outcome is uncertain.", {
+          request_id: requestId
+        });
+        uploadedPath = null; // Preserve the object pending idempotency reconciliation.
+        throw gatewayError(
+          503,
+          "DOCUMENT_REGISTRATION_UNCERTAIN",
+          "Mainnet registration could not be confirmed. The private PDF was retained; reconcile this request before retrying."
+        );
+      }
+
       if (registered && registered.error) {
         const status = rpcHttpStatus(registered.error);
+        await removeUploadedObject(uploadedPath);
+        uploadedPath = null;
         throw gatewayError(status, "DOCUMENT_REGISTRATION_REJECTED", status >= 500
           ? "The verified document could not be registered in Mainnet."
           : "The document registration was rejected by Mainnet governance controls.");
@@ -236,7 +258,15 @@ function createCoreDisclosureGatewayRouter(dependencies = {}) {
 
       const result = normalizeRpc(registered && registered.data);
       if (!result || result.success !== true || !result.disclosure_version_id) {
-        throw gatewayError(502, "DOCUMENT_REGISTRATION_UNCONFIRMED", "Mainnet did not confirm the document registration.");
+        console.error("[CORE DISCLOSURE GATEWAY] Registration response was not conclusive.", {
+          request_id: requestId
+        });
+        uploadedPath = null; // A committed row may already reference this object.
+        throw gatewayError(
+          503,
+          "DOCUMENT_REGISTRATION_UNCONFIRMED",
+          "Mainnet did not confirm the registration outcome. The private PDF was retained for reconciliation."
+        );
       }
 
       // Replayed idempotency requests return the original record. Remove the
@@ -268,7 +298,12 @@ function createCoreDisclosureGatewayRouter(dependencies = {}) {
         }
       });
     } catch (error) {
-      if (uploadedPath) await removeUploadedObject(uploadedPath);
+      // Before the RPC starts, no registry row can reference this new upload,
+      // so normal validation/storage failures can clean it up. After the RPC
+      // starts, preserve the object unless the RPC returned a definite SQL
+      // error; a lost response must never cause a potentially committed file
+      // to be deleted.
+      if (uploadedPath && !registrationAttempted) await removeUploadedObject(uploadedPath);
       return sendError(res, error);
     }
   });
