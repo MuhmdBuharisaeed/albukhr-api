@@ -220,6 +220,17 @@ app.use(
   })
 );
 
+/* =========================================================
+   CORE INVESTOR DISCLOSURE / CONSENT RAW BODY
+========================================================= */
+
+app.use(
+  "/api/core-projects/:projectId/preparation/:sectionVersionId/disclosure-documents",
+  express.raw({
+    type: () => true,
+    limit: "10mb"
+  })
+);
 
 /* =========================================================
    JSON BODY
