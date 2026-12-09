@@ -1,161 +1,170 @@
 
-"use strict";
+-- READ-ONLY preflight for the Core Disclosure / Consent verification gateway.
+-- Mainnet Supabase only. This file contains SELECT statements only.
 
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
+-- 1. Required tables and schemas.
+SELECT
+  to_regclass('albukhr_security.core_project_disclosure_versions') AS disclosure_registry,
+  to_regclass('albukhr_security.core_project_preparation_section_versions') AS preparation_versions,
+  to_regclass('albukhr_security.core_project_preparation_evidence') AS preparation_evidence,
+  to_regclass('albukhr_security.core_project_preparation_events') AS preparation_events,
+  to_regclass('storage.objects') AS storage_objects;
 
-const ROOT = path.resolve(__dirname, "..");
-const server = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
-const corsPolicy = fs.readFileSync(path.join(ROOT, "src/admin-cors-policy.js"), "utf8");
-const migration = fs.readFileSync(
-  path.join(ROOT, "database/migrations/20261209062500_core_project_disclosure_server_verification_v1.sql"),
-  "utf8"
-);
-const preflight = fs.readFileSync(
-  path.join(ROOT, "database/mainnet_core_disclosure_gate_preflight.sql"),
-  "utf8"
-);
+-- 2. Existing disclosure records. Historical records are preserved.
+SELECT
+  count(*)::bigint AS existing_disclosure_records,
+  count(*) FILTER (WHERE network='mainnet')::bigint AS mainnet_records,
+  count(*) FILTER (WHERE disclosure_type='investor_disclosure')::bigint AS investor_disclosure_records,
+  count(*) FILTER (WHERE disclosure_type='consent_terms')::bigint AS consent_terms_records
+FROM albukhr_security.core_project_disclosure_versions;
 
-test("server imports and mounts the Core Disclosure gateway once", () => {
-  assert.match(
-    server,
-    /createCoreDisclosureGatewayRouter\s*\}\s*=\s*require\("\.\/src\/core-disclosure-gateway"\)/
-  );
+-- 3. Storage bucket must remain private, PDF-capable and capped at 10 MiB.
+SELECT
+  id,
+  name,
+  public,
+  file_size_limit,
+  allowed_mime_types
+FROM storage.buckets
+WHERE id='core-project-preparation-evidence';
 
-  assert.equal(
-    (server.match(/createCoreDisclosureGatewayRouter\(/g) || []).length,
-    1
-  );
+-- 4. Section 11 schema must continue to use its current long_text linkage field.
+SELECT
+  section_code,
+  field_code,
+  field_type,
+  is_required,
+  min_length,
+  max_length,
+  help_text
+FROM albukhr_security.core_project_preparation_field_catalog
+WHERE section_code='staking_terms'
+  AND field_code='disclosure_consent_linkage';
 
-  assert.match(
-    server,
-    /app\.use\(\s*"\/api\/core-projects",\s*createCoreDisclosureGatewayRouter\(\{\s*express,\s*supabase\s*\}\)\s*\)/
-  );
-});
+-- 5. Existing Core project profiles and Section 11 state (no changes).
+SELECT
+  p.core_slot,
+  p.project_code,
+  p.status,
+  s.section_state,
+  s.current_version_id,
+  s.approved_version_id,
+  v.version_state,
+  v.created_by
+FROM public.projects p
+JOIN albukhr_security.core_project_preparation_profiles pr
+  ON pr.project_id=p.id
+ AND pr.network='mainnet'
+JOIN albukhr_security.core_project_preparation_sections s
+  ON s.profile_id=pr.id
+ AND s.section_code='staking_terms'
+LEFT JOIN albukhr_security.core_project_preparation_section_versions v
+  ON v.id=s.current_version_id
+ AND v.project_id=p.id
+WHERE p.project_type='core'
+  AND p.network='mainnet'
+  AND p.core_slot BETWEEN 1 AND 7
+ORDER BY p.core_slot;
 
-test("raw PDF parser is mounted before express.json and matches the upload route", () => {
-  const rawIndex = server.indexOf(
-    '"/api/core-projects/:projectId/preparation/:sectionVersionId/disclosure-documents"'
-  );
+-- 6. Existing document registry immutability and RLS.
+SELECT
+  c.relrowsecurity AS rls_enabled,
+  c.relforcerowsecurity AS rls_forced,
+  has_table_privilege(
+    'authenticated',
+    'albukhr_security.core_project_disclosure_versions',
+    'INSERT'
+  ) AS authenticated_insert,
+  has_table_privilege(
+    'authenticated',
+    'albukhr_security.core_project_disclosure_versions',
+    'UPDATE'
+  ) AS authenticated_update,
+  has_table_privilege(
+    'service_role',
+    'albukhr_security.core_project_disclosure_versions',
+    'INSERT'
+  ) AS service_role_insert,
+  has_table_privilege(
+    'service_role',
+    'albukhr_security.core_project_disclosure_versions',
+    'UPDATE'
+  ) AS service_role_update
+FROM pg_class c
+WHERE c.oid='albukhr_security.core_project_disclosure_versions'::regclass;
 
-  // Match the actual JSON middleware registration, not comments mentioning
-  // express.json() earlier in server.js.
-  const jsonMatch = server.match(/app\.use\(\s*express\.json\(/);
-  const jsonIndex = jsonMatch ? jsonMatch.index : -1;
+-- 7. Existing bucket object access policies.
+SELECT
+  schemaname,
+  tablename,
+  policyname,
+  roles,
+  cmd,
+  qual,
+  with_check
+FROM pg_policies
+WHERE schemaname='storage'
+  AND tablename='objects'
+  AND policyname ILIKE '%Core preparation evidence%'
+ORDER BY policyname;
 
-  assert.notEqual(
-    rawIndex,
-    -1,
-    "Core Disclosure raw parser path must exist"
-  );
+-- 8. Existing append-only preparation event object types include disclosure_version.
+SELECT
+  conname,
+  pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid='albukhr_security.core_project_preparation_events'::regclass
+  AND conname='core_prep_event_object_type_ck';
 
-  assert.notEqual(
-    jsonIndex,
-    -1,
-    "JSON parser middleware must exist"
-  );
+-- 9. Dependencies needed by the registration RPC must exist before migration.
+-- The path parser is used at RPC runtime; the composite key is required by
+-- the additive FK that binds each disclosure version to the same project.
+SELECT
+  to_regprocedure(
+    'albukhr_security.parse_core_preparation_evidence_path(text)'
+  ) AS preparation_evidence_path_parser,
+  EXISTS (
+    SELECT 1
+    FROM pg_index i
+    WHERE i.indrelid = to_regclass(
+      'albukhr_security.core_project_preparation_section_versions'
+    )
+      AND i.indisunique
+      AND i.indisvalid
+      AND i.indisready
+      AND i.indpred IS NULL
+      AND (
+        pg_catalog.strpos(
+          pg_catalog.pg_get_indexdef(i.indexrelid),
+          '(id, project_id)'
+        ) > 0
+      )
+  ) AS composite_section_version_project_key_exists;
 
-  assert.ok(
-    rawIndex < jsonIndex,
-    "raw PDF parser must run before JSON parsing"
-  );
+-- 10. Inspect check constraints on the evidence table before adding the two
+-- document evidence types. In particular, confirm both investor_disclosure
+-- and consent_terms are accepted by the existing evidence_type constraints.
+SELECT
+  conname,
+  pg_catalog.pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid=to_regclass(
+  'albukhr_security.core_project_preparation_evidence'
+)
+  AND contype='c'
+ORDER BY conname;
 
-  const nextSectionIndex = server.indexOf(
-    "/* =========================================================",
-    rawIndex
-  );
-
-  const rawBlock = server.slice(
-    rawIndex,
-    nextSectionIndex === -1 ? undefined : nextSectionIndex
-  );
-
-  assert.match(
-    rawBlock,
-    /express\.raw\(\s*\{\s*type:\s*\(\)\s*=>\s*true,\s*limit:\s*"10mb"/
-  );
-});
-
-test("CORS policy scopes the Admin exception to Core Disclosure paths without credentialed cookies", () => {
-  assert.match(
-    corsPolicy,
-    /CORE_DISCLOSURE_PATH\s*=\s*"\/api\/core-projects"/
-  );
-
-  assert.match(
-    corsPolicy,
-    /isCoreDisclosureRoute\s*=\s*isExactOrChildPath\(pathname, CORE_DISCLOSURE_PATH\)/
-  );
-
-  assert.match(
-    corsPolicy,
-    /return isExactOrChildPath\(pathname, ADMIN_SESSION_PATH\)\s*\|\|\s*isExactOrChildPath\(pathname, PROJECT_UPDATES_PATH\)/
-  );
-
-  assert.doesNotMatch(
-    corsPolicy,
-    /isCoreDisclosureRoute[\s\S]{0,300}return true/
-  );
-});
-
-test("migration keeps registration Mainnet-only, service-role-only and hash-bound to the saved Section 11 draft", () => {
-  assert.match(
-    migration,
-    /coalesce\(auth\.role\(\),''\)\s*<>\s*'service_role'/i
-  );
-
-  assert.match(
-    migration,
-    /lower\(pg_catalog\.btrim\(p\.network\)\)='mainnet'/i
-  );
-
-  assert.match(
-    migration,
-    /v_expected_hash\s+IS DISTINCT FROM\s+p_content_sha256/i
-  );
-
-  assert.match(
-    migration,
-    /REVOKE ALL ON FUNCTION[\s\S]*FROM PUBLIC, anon, authenticated/i
-  );
-
-  assert.match(
-    migration,
-    /GRANT EXECUTE ON FUNCTION[\s\S]*TO service_role/i
-  );
-});
-
-test("read-only preflight checks parser and composite FK dependencies before migration", () => {
-  assert.match(
-    preflight,
-    /to_regprocedure\('albukhr_security\.parse_core_preparation_evidence_path\(text\)'\)/
-  );
-
-  assert.match(
-    preflight,
-    /composite_section_version_project_key_exists/
-  );
-
-  // Allow whitespace and line breaks in the SQL expression.
-  assert.match(
-    preflight,
-    /pg_catalog\.strpos\(\s*pg_catalog\.pg_get_indexdef\(i\.indexrelid\),\s*'\(id, project_id\)'\s*\)\s*>\s*0/
-  );
-
-  assert.match(
-    preflight,
-    /core_project_preparation_evidence/
-  );
-
-  assert.match(
-    preflight,
-    /core_project_preparation_events/
-  );
-
-  assert.doesNotMatch(
-    preflight,
-    /\b(ALTER|INSERT|UPDATE|DELETE|DROP|CREATE|GRANT|REVOKE)\s+/i
-  );
-});
+-- 11. Inspect the columns used by the immutable evidence and audit writes.
+SELECT
+  table_name,
+  column_name,
+  data_type,
+  is_nullable
+FROM information_schema.columns
+WHERE table_schema='albukhr_security'
+  AND table_name IN (
+    'core_project_disclosure_versions',
+    'core_project_preparation_evidence',
+    'core_project_preparation_events'
+  )
+ORDER BY table_name, ordinal_position;
