@@ -138,9 +138,10 @@ test("read-only preflight checks parser and composite FK dependencies before mig
     /composite_section_version_project_key_exists/
   );
 
+  // Allow whitespace and line breaks in the SQL expression.
   assert.match(
     preflight,
-    /pg_catalog\.strpos\(pg_catalog\.pg_get_indexdef\(i\.indexrelid\), '\(id, project_id\)'\) > 0/
+    /pg_catalog\.strpos\(\s*pg_catalog\.pg_get_indexdef\(i\.indexrelid\),\s*'\(id, project_id\)'\s*\)\s*>\s*0/
   );
 
   assert.match(
