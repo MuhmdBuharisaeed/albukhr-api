@@ -15,6 +15,7 @@
     "test:staking-durations": "node --test test/staking-duration-catalogue.test.js",
     "test:core-stake-admission": "node --test test/core-stake-admission.test.js test/core-stake-admission-gateway.test.js test/core-stake-admission-gateway-integration.test.cjs test/core-stake-admission-integration-wiring.test.cjs test/core-stake-admission-reconciliation.test.cjs test/core-stake-admission-orphan-review.test.cjs",
     "test:core-stake-admission-orphan-review": "node --test test/core-stake-admission-orphan-review.test.cjs",
+    "test:core-disclosure": "node --test test/core-disclosure-gateway.test.cjs test/core-disclosure-gateway-route.test.cjs test/core-disclosure-gateway.integration.test.cjs test/core-disclosure-migration-static.test.cjs tests/core-disclosure-server-wiring.test.cjs",
     "test:project-updates": "node --test test/project-updates-validation.test.js",
     "test:project-updates-access": "node --test test/project-updates-admin-access.test.js",
     "test:wallet": "node --test test/wallet-balance-service.test.js",
