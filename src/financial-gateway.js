@@ -30,6 +30,7 @@ const {
   getMainnetReceivingWalletPaymentBinding
 } = require("./global-receiving-wallet-payment");
 const { coreLiquidityGatewayRouter } = require("./core-liquidity-gateway");
+const { coreLiquidityCancellationGatewayRouter } = require("./core-liquidity-cancel-gateway");
 const { createCoreStakeAdmissionGatewayRouter } = require("./core-stake-admission-gateway");
 const { createCoreStakeAdmissionReconciliationRouter } = require("./core-stake-admission-reconciliation");
 
@@ -44,6 +45,9 @@ const coreLiquidityU2aEnabled =
 
 if (coreLiquidityU2aEnabled) {
   router.use(coreLiquidityGatewayRouter);
+  // Cancellation reconciliation shares the exact same closed-by-default gate.
+  // It cannot be exposed independently of the Core Liquidity gateway.
+  router.use(coreLiquidityCancellationGatewayRouter);
   console.log("[ALBUKHR API] Core Liquidity U2A gateway enabled.");
 } else {
   console.log("[ALBUKHR API] Core Liquidity U2A gateway disabled.");
