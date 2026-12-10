@@ -29,6 +29,8 @@ const TEST_FILES = [
   "test/global-receiving-wallet-gateway-contract.test.js",
   "test/core-liquidity-readiness.test.js",
   "test/core-liquidity-gateway-readiness-contract.test.js",
+  "test/core-liquidity-cancel-contract.test.js",
+  "test/core-liquidity-cancel-gateway.test.js",
   "test/dapp-service-pi-payment-verifier.test.js",
   "test/dapp-service-v2-gateway-contract.test.js",
   "test/dapp-service-v2-gateway-integration.test.js",
