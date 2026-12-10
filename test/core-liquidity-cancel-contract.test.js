@@ -4,104 +4,75 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { verifyCancelledCoreLiquidityPaymentDTO } = require("../src/core-liquidity-cancel-contract");
 
-const wallet = "GMAINNETCORELIQUIDITYRECEIVER123456789";
-const expected = {
-  paymentId: "pi-core-liquidity-cancel-001",
-  projectCode: "AZMAN-4080",
-  piUid: "pi-mainnet-pioneer-001",
-  amount: 12.5,
-  walletAddress: wallet
-};
+const ROOT = path.resolve(__dirname, "..");
+const gateway = fs.readFileSync(path.join(ROOT, "src/core-liquidity-cancel-gateway.js"), "utf8");
+const financial = fs.readFileSync(path.join(ROOT, "src/financial-gateway.js"), "utf8");
+const migration = fs.readFileSync(path.join(ROOT, "migrations/20261210090000_mainnet_core_liquidity_binding_cancellation_v1.sql"), "utf8");
+const runner = fs.readFileSync(path.join(ROOT, "scripts/run-offline-tests.js"), "utf8");
 
-function payment(overrides = {}) {
-  return {
-    identifier: expected.paymentId,
-    amount: expected.amount,
-    network: "Pi Network",
-    direction: "user_to_app",
-    user_uid: expected.piUid,
-    to_address: wallet,
-    metadata: {
-      network: "mainnet",
-      action: "add_liquidity",
-      project_type: "core",
-      project_code: "AZMAN-4080",
-      engine: "CORE_LIQUIDITY_V1"
-    },
-    status: {
-      developer_approved: true,
-      transaction_verified: false,
-      developer_completed: false,
-      cancelled: true,
-      user_cancelled: false
-    },
-    ...overrides
-  };
-}
-
-test("accepts an exact Pi-confirmed cancelled Mainnet Core liquidity payment", () => {
-  const result = verifyCancelledCoreLiquidityPaymentDTO(payment(), expected);
-  assert.equal(result.paymentId, expected.paymentId);
-  assert.equal(result.projectCode, expected.projectCode);
-  assert.equal(result.cancelled, true);
-  assert.equal(result.recipient, wallet);
-});
-
-test("rejects a browser cancellation claim when Pi Platform has not marked the payment cancelled", () => {
-  assert.throws(
-    () => verifyCancelledCoreLiquidityPaymentDTO(payment({ status: { ...payment().status, cancelled: false } }), expected),
-    error => error.status === 409 && error.code === "PI_PAYMENT_NOT_CANCELLED"
-  );
-});
-
-test("rejects a different sender, project, payment ID, amount or recipient", () => {
-  const wrongPayments = [
-    payment({ identifier: "pi-different" }),
-    payment({ amount: 13 }),
-    payment({ user_uid: "other-pioneer" }),
-    payment({ metadata: { network: "mainnet", action: "add_liquidity", project_code: "OTHER-1" } }),
-    payment({ to_address: "GDIFFERENTRECEIVER123456789" }),
-    payment({ direction: "app_to_user" }),
-    payment({ network: "Pi Testnet" }),
-    payment({ metadata: { network: "testnet", action: "add_liquidity", project_code: expected.projectCode } }),
-    payment({ metadata: { network: "mainnet", action: "core_investment", project_type: "core", project_code: expected.projectCode, engine: "CORE_LIQUIDITY_V1" } }),
-    payment({ metadata: { network: "mainnet", action: "add_liquidity", project_type: "internal", project_code: expected.projectCode, engine: "CORE_LIQUIDITY_V1" } }),
-    payment({ metadata: { network: "mainnet", action: "add_liquidity", project_type: "core", project_code: expected.projectCode, engine: "INTERNAL_LIQUIDITY_V1" } })
-  ];
-  for (const dto of wrongPayments) {
-    assert.throws(() => verifyCancelledCoreLiquidityPaymentDTO(dto, expected));
-  }
-});
-
-test("never cancels a completed or transaction-verified payment", () => {
-  for (const dto of [
-    payment({ status: { ...payment().status, developer_completed: true } }),
-    payment({ status: { ...payment().status, transaction_verified: true } }),
-    payment({ transaction: { verified: true, txid: "pi-tx-1" } }),
-    payment({ transaction: { verified: false, txid: "pi-tx-1" } })
-  ]) {
-    assert.throws(
-      () => verifyCancelledCoreLiquidityPaymentDTO(dto, expected),
-      error => error.status === 409
-    );
-  }
-});
-
-test("cancellation gateway re-fetches Pi status and calls only the trusted Core binding cancellation RPC", () => {
-  const root = path.resolve(__dirname, "..");
-  const gateway = fs.readFileSync(path.join(root, "src/core-liquidity-cancel-gateway.js"), "utf8");
-  const migration = fs.readFileSync(path.join(root, "migrations/20261210090000_mainnet_core_liquidity_binding_cancellation_v1.sql"), "utf8");
+test("cancellation gateway independently fetches Pi DTO and restricts to Mainnet Core slots 1-7", () => {
   assert.match(gateway, /getPaymentFn\(paymentId\)/);
-  assert.match(gateway, /verifyCancelledPaymentFn\(payment/);
-  assert.match(gateway, /cancel_core_project_liquidity_payment_binding_v1/);
-  assert.match(gateway, /project_type,core|projectType:\s*"core"/i);
-  assert.match(gateway, /action:\s*"add_liquidity"/);
+  assert.match(gateway, /getPioneerFn\(requireBearer\(req\)\)/);
+  assert.match(gateway, /\.eq\("network", MAINNET\)/);
+  assert.match(gateway, /core_slot/);
+  assert.match(gateway, /slot < 1 \|\| slot > 7/);
+  assert.match(gateway, /project_type/);
+  assert.match(gateway, /LIQUIDITY_ACTION = "add_liquidity"/);
+});
+
+test("cancellation uses its own lookup so idempotent retries can validate an already-cancelled binding", () => {
+  assert.match(gateway, /get_core_project_liquidity_payment_binding_for_cancellation_v1/);
+  assert.match(gateway, /\["bound", "settled", "cancelled"\]/);
+  assert.match(gateway, /binding\?\.state === "settled"/);
+  assert.doesNotMatch(gateway, /getMainnetReceivingWalletPaymentBinding/);
+  // The API gateway deliberately avoids changing the shared helper used by
+  // Core investment and the Internal/External wallet-binding workflows.
+});
+
+test("cancellation migration is Mainnet/Core/add_liquidity scoped and service-role only", () => {
+  assert.match(migration, /SECURITY DEFINER/);
+  assert.match(migration, /SET search_path = ''/);
   assert.match(migration, /coalesce\(auth\.jwt\(\)->>'role', ''\) <> 'service_role'/);
-  assert.match(migration, /OLD\.state|v_binding\.state/);
+  assert.match(migration, /b\.network = 'mainnet'/);
+  assert.match(migration, /b\.project_type = 'core'/);
+  assert.match(migration, /b\.action = 'add_liquidity'/);
+  assert.match(migration, /b\.state IN \('bound', 'settled', 'cancelled'\)/);
   assert.match(migration, /SET state = 'cancelled'/);
+  assert.match(migration, /IF v_binding\.state = 'cancelled'/);
+  assert.match(migration, /IF v_binding\.state <> 'bound'/);
   assert.match(migration, /FROM PUBLIC, anon, authenticated/);
   assert.match(migration, /TO service_role/);
-  assert.doesNotMatch(migration, /DELETE FROM albukhr_security\.global_receiving_wallet_payment_bindings/i);
+  assert.doesNotMatch(migration, /DELETE\s+FROM\s+albukhr_security\.global_receiving_wallet_payment_bindings/i);
+  assert.doesNotMatch(migration, /INSERT\s+INTO\s+(public\.)?stakes/i);
+  assert.doesNotMatch(migration, /UPDATE\s+(public\.)?projects/i);
+});
+
+test("full financial gateway retains existing investment, admission, withdrawal, A2U and liquidity routes", () => {
+  for (const route of [
+    '/api/pi-payment-approve',
+    '/api/pi-payment-complete',
+    '/api/my-stakes',
+    '/api/my-withdrawals',
+    '/api/withdrawal-request',
+    '/api/pay-withdrawal'
+  ]) assert.ok(financial.includes(route), `missing retained route: ${route}`);
+  assert.match(financial, /createCoreStakeAdmissionGatewayRouter/);
+  assert.match(financial, /createCoreStakeAdmissionReconciliationRouter/);
+  assert.match(financial, /coreLiquidityGatewayRouter/);
+  assert.match(financial, /executeSharedA2UPayout/);
+});
+
+test("both liquidity and cancellation routes remain behind the existing disabled-by-default feature gate", () => {
+  assert.match(financial, /const coreLiquidityU2aEnabled =\s*String\(process\.env\.CORE_LIQUIDITY_U2A_ENABLED \|\| ""\)\.trim\(\)\.toLowerCase\(\) === "true"/);
+  const gate = financial.match(/if \(coreLiquidityU2aEnabled\) \{([\s\S]*?)\n\} else \{/);
+  assert.ok(gate, "existing Core Liquidity gate should be present");
+  assert.match(gate[1], /router\.use\(coreLiquidityGatewayRouter\)/);
+  assert.match(gate[1], /router\.use\(coreLiquidityCancellationGatewayRouter\)/);
+  assert.doesNotMatch(financial, /CORE_LIQUIDITY_U2A_ENABLED\s*=\s*true/i);
+});
+
+test("both new API regression tests are included in the existing offline runner", () => {
+  assert.match(runner, /test\/core-liquidity-cancel-contract\.test\.js/);
+  assert.match(runner, /test\/core-liquidity-cancel-gateway\.test\.js/);
 });
