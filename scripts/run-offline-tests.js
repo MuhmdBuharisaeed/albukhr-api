@@ -31,6 +31,7 @@ const TEST_FILES = [
   "test/core-liquidity-gateway-readiness-contract.test.js",
   "test/core-liquidity-cancel-contract.test.js",
   "test/core-liquidity-cancel-gateway.test.js",
+  "test/core-project-auto-activation-contract.test.cjs",
   "test/dapp-service-pi-payment-verifier.test.js",
   "test/dapp-service-v2-gateway-contract.test.js",
   "test/dapp-service-v2-gateway-integration.test.js",
