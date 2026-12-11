@@ -1,5 +1,6 @@
 -- ALBUKHR Mainnet Core Project Auto Activation v1
--- Additive activation engine. Preserves existing manual activation roles:
+-- Shared activation engine for all seven Mainnet Core Projects (Slots 1-7).
+-- Preserves existing manual activation roles:
 -- super_admin, finance_admin, approval_admin.
 -- Does not alter Core pre-liquidity snapshot state/constraints or settlement logic.
 -- Pi approval is evidenced through the existing Global Receiving Wallet Registry:
@@ -219,13 +220,15 @@ BEGIN
   WHERE p.id=p_project_id
     AND pg_catalog.lower(pg_catalog.btrim(p.network))='mainnet'
     AND pg_catalog.lower(pg_catalog.btrim(p.project_type))='core'
-    AND p.core_slot BETWEEN 1 AND 7;
+    AND p.core_slot BETWEEN 1 AND 7
+    AND ((p.core_slot=7 AND p.project_code='HAUWAL-6552')
+      OR (p.core_slot BETWEEN 1 AND 6 AND p.project_code <> 'HAUWAL-6552'));
 
   IF NOT FOUND THEN
     RETURN pg_catalog.jsonb_build_object(
       'success',true,'allowed',false,'network','mainnet','project_id',p_project_id,
       'blockers',pg_catalog.jsonb_build_array(
-        pg_catalog.jsonb_build_object('code','INVALID_MAINNET_CORE_PROJECT','message','Only one of the seven Mainnet Core Projects is eligible.')
+        pg_catalog.jsonb_build_object('code','INVALID_MANAGED_MAINNET_CORE_PROJECT','message','Only valid Mainnet Core Slots 1-7 are eligible for the shared activation engine.')
       )
     );
   END IF;
@@ -451,9 +454,8 @@ BEGIN
     );
   END IF;
 
-  -- Governance holds in this new activation engine are deliberately scoped
-  -- to auto-managed Core Slots 1-6. HAUWAL Slot 7 retains its existing path.
-  IF v_project.core_slot BETWEEN 1 AND 6 AND v_project.project_code <> 'HAUWAL-6552' THEN
+  -- Global and project-specific governance holds apply uniformly to Core Slots 1-7.
+  IF v_project.core_slot BETWEEN 1 AND 7 THEN
     SELECT c.id INTO v_global_hold_event_id
     FROM albukhr_security.core_project_activation_control_events c
     WHERE c.scope_code='global'
@@ -480,7 +482,7 @@ BEGIN
 
     IF coalesce(v_global_hold,false) THEN
       v_blockers := v_blockers || pg_catalog.jsonb_build_array(
-        pg_catalog.jsonb_build_object('code','GLOBAL_CORE_ACTIVATION_HOLD','message','A Super Admin global activation hold is active for the managed Core activation scope (Slots 1-6).')
+        pg_catalog.jsonb_build_object('code','GLOBAL_CORE_ACTIVATION_HOLD','message','A Super Admin global activation hold is active for all Core Slots (1-7).')
       );
     END IF;
 
@@ -606,10 +608,6 @@ BEGIN
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'A valid Mainnet Core Project is required.' USING ERRCODE='42501';
-  END IF;
-
-  IF v_project.core_slot=7 OR v_project.project_code='HAUWAL-6552' THEN
-    RAISE EXCEPTION 'HAUWAL-6552 / Core Slot 7 is excluded from the new auto-activation snapshot engine and retains its existing manual lifecycle.' USING ERRCODE='42501';
   END IF;
 
   SELECT s.* INTO v_snapshot
@@ -760,10 +758,6 @@ BEGIN
     RAISE EXCEPTION 'A valid Mainnet Core Project is required.' USING ERRCODE='42501';
   END IF;
 
-  IF v_project.core_slot=7 OR v_project.project_code='HAUWAL-6552' THEN
-    RAISE EXCEPTION 'HAUWAL-6552 / Core Slot 7 is excluded from the new auto-activation finalizer.' USING ERRCODE='42501';
-  END IF;
-
   IF v_project.status='active' THEN
     RETURN pg_catalog.jsonb_build_object(
       'success',true,'idempotent',true,'project_id',v_project.id,
@@ -810,6 +804,39 @@ BEGIN
     public.withdrawal_requests,
     storage.objects
   IN SHARE MODE;
+
+  -- Revalidate the invoking admin after role tables are locked. This closes
+  -- the gap between the outer RPC authorization check and final activation.
+  IF p_actor_authority IN ('super_admin','finance_admin','approval_admin') THEN
+    IF p_actor_user_id IS NULL
+       OR auth.uid() IS DISTINCT FROM p_actor_user_id
+       OR coalesce(auth.jwt()->>'aal','') <> 'aal2'
+    THEN
+      RAISE EXCEPTION 'The manual activation actor no longer matches the authenticated AAL2 session.'
+        USING ERRCODE='42501';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM albukhr_security.admin_users au
+      JOIN albukhr_security.admin_role_assignments ara ON ara.user_id=au.user_id
+      WHERE au.user_id=p_actor_user_id
+        AND au.status='active'
+        AND ara.active IS TRUE
+        AND ara.role::text=p_actor_authority
+    ) THEN
+      RAISE EXCEPTION 'The manual activation actor no longer has the required active Admin role.'
+        USING ERRCODE='42501';
+    END IF;
+  ELSIF p_actor_authority='system' THEN
+    IF session_user <> 'postgres' OR p_actor_user_id IS NOT NULL THEN
+      RAISE EXCEPTION 'Automatic activation must run as postgres without an Admin actor.'
+        USING ERRCODE='42501';
+    END IF;
+  ELSE
+    RAISE EXCEPTION 'Invalid Core activation actor authority.'
+      USING ERRCODE='42501';
+  END IF;
 
   SELECT s.* INTO v_snapshot
   FROM albukhr_security.core_project_activation_snapshots s
@@ -1007,9 +1034,6 @@ BEGIN
     IF NOT FOUND THEN
       RAISE EXCEPTION 'A valid Mainnet Core Project is required for a project-specific hold.' USING ERRCODE='42501';
     END IF;
-    IF v_project.core_slot=7 OR v_project.project_code='HAUWAL-6552' THEN
-      RAISE EXCEPTION 'HAUWAL-6552 / Core Slot 7 remains outside the new activation-control scope.' USING ERRCODE='42501';
-    END IF;
     v_scope := 'project';
   END IF;
 
@@ -1103,8 +1127,7 @@ BEGIN
     FROM public.projects p
     WHERE p.network='mainnet'
       AND p.project_type='core'
-      AND p.core_slot BETWEEN 1 AND 6
-      AND p.project_code <> 'HAUWAL-6552'
+      AND p.core_slot BETWEEN 1 AND 7
       AND p.status='approved'
     ORDER BY p.core_slot
   LOOP
@@ -1226,8 +1249,6 @@ DECLARE
   v_user_id uuid := auth.uid();
   v_request_id uuid := gen_random_uuid();
   v_project public.projects%ROWTYPE;
-  v_treasury public.project_treasury%ROWTYPE;
-  v_term_count integer := 0;
   v_evaluation jsonb;
   v_reason text := nullif(left(trim(coalesce(p_reason,'')),1000),'');
 BEGIN
@@ -1271,91 +1292,8 @@ BEGIN
     RAISE EXCEPTION 'Only APPROVED Core Projects can be activated';
   END IF;
 
-  -- HAUWAL is explicitly retained on its existing manual activation contract.
-  -- It is not evaluated by the new readiness snapshot, hold or scheduler path.
-  IF v_project.core_slot=7 OR v_project.project_code='HAUWAL-6552' THEN
-    IF v_project.core_slot<>7 OR v_project.project_code<>'HAUWAL-6552' THEN
-      RAISE EXCEPTION 'Protected Core Slot 7 registry identity mismatch.' USING ERRCODE='42501';
-    END IF;
-
-    SELECT * INTO v_treasury
-    FROM public.project_treasury
-    WHERE project_id=p_project_id
-    FOR UPDATE;
-
-    IF NOT FOUND
-       OR v_treasury.network <> 'mainnet'
-       OR v_treasury.status NOT IN ('active','locked')
-    THEN
-      RAISE EXCEPTION 'Project treasury is not configured and active';
-    END IF;
-
-    IF nullif(btrim(v_treasury.treasury_wallet),'') IS NULL
-       OR v_treasury.required_liquidity IS NULL
-    THEN
-      RAISE EXCEPTION 'Treasury configuration is incomplete';
-    END IF;
-
-    IF coalesce(v_treasury.verified_liquidity,0) < v_treasury.required_liquidity THEN
-      RAISE EXCEPTION 'Required liquidity has not been verified';
-    END IF;
-
-    SELECT count(*) INTO v_term_count
-    FROM public.project_staking_term_versions tv
-    WHERE tv.project_id=v_project.id
-      AND tv.project_code=v_project.project_code
-      AND tv.network='mainnet'
-      AND tv.term_status='published'
-      AND tv.effective_from<=now()
-      AND (tv.effective_until IS NULL OR tv.effective_until>now());
-
-    IF coalesce(v_term_count,0)=0 THEN
-      RAISE EXCEPTION 'No published staking term exists for this exact Mainnet Core Project';
-    END IF;
-
-    UPDATE public.projects
-    SET status='active',updated_at=now()
-    WHERE id=v_project.id AND status='approved';
-
-    INSERT INTO albukhr_security.admin_audit_log(
-      actor_user_id,action,target_table,target_id,request_id,success,details
-    )
-    VALUES(
-      v_user_id,'activate_core_project','public.projects',v_project.id::text,
-      v_request_id,true,
-      jsonb_build_object(
-        'project_id',v_project.id,
-        'project_code',v_project.project_code,
-        'core_slot',v_project.core_slot,
-        'network','mainnet',
-        'previous_status','approved',
-        'new_status','active',
-        'verified_liquidity',v_treasury.verified_liquidity,
-        'required_liquidity',v_treasury.required_liquidity,
-        'staking_terms_ready',true,
-        'staking_contract','v2',
-        'published_term_count',v_term_count,
-        'reason',v_reason,
-        'activation_contract','legacy_hauwal_slot7_manual_v1'
-      )
-    );
-
-    RETURN jsonb_build_object(
-      'success',true,
-      'project_id',v_project.id,
-      'project_code',v_project.project_code,
-      'previous_status','approved',
-      'status','active',
-      'verified_liquidity',v_treasury.verified_liquidity,
-      'required_liquidity',v_treasury.required_liquidity,
-      'published_term_count',v_term_count,
-      'contract','legacy_hauwal_slot7_manual_v1',
-      'request_id',v_request_id
-    );
-  END IF;
-
-  -- Slots 1-6 retain the existing manual roles but now share the full
-  -- auto-activation readiness snapshot and final transactional re-check.
+  -- All seven Core Projects, including HAUWAL Slot 7, use the same
+  -- immutable readiness snapshot and final transactional re-check.
   v_evaluation := albukhr_security.core_project_activation_evaluate_snapshot_v1(
     p_project_id,v_user_id,'manual_admin',v_request_id
   );
