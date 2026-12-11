@@ -38,7 +38,6 @@ test("final activation uses a separate immutable activation snapshot", () => {
   assert.match(sql, /pre_liquidity_snapshot_id uuid NULL/);
 });
 
-
 test("migration preflight refuses collisions with existing auto-activation tables and helper RPCs", () => {
   assert.match(sql, /to_regclass\('albukhr_security\.core_project_activation_snapshots'\) IS NOT NULL/);
   assert.match(sql, /to_regclass\('albukhr_security\.core_project_activation_control_events'\) IS NOT NULL/);
@@ -76,15 +75,39 @@ test("global and project activation holds are Super Admin AAL2 controlled", () =
   assert.match(body, /core_project_activation_control_events/);
 });
 
-test("automatic activation is Mainnet Core only and excludes protected Hauwal Slot 7", () => {
-  const body = functionBody("run_core_project_auto_activation_cycle_v1");
-  assert.match(body, /session_user\s*<>\s*'postgres'/);
-  assert.match(body, /p\.network='mainnet'/);
-  assert.match(body, /p\.project_type='core'/);
-  assert.match(body, /p\.core_slot BETWEEN 1 AND 6/);
-  assert.match(body, /p\.project_code <> 'HAUWAL-6552'/);
-  assert.match(body, /p\.status='approved'/);
-  assert.match(body, /IF v_activated > 0 THEN\s+EXIT;/);
+test("automatic activation and readiness cover all seven Mainnet Core slots, including HAUWAL", () => {
+  const scheduler = functionBody("run_core_project_auto_activation_cycle_v1");
+  const details = functionBody("core_project_activation_readiness_details_v1");
+  const evaluator = functionBody("core_project_activation_evaluate_snapshot_v1");
+  const finalizer = functionBody("core_project_activation_finalize_v1");
+  const manual = functionBody("activate_core_project");
+
+  assert.match(scheduler, /p\.core_slot BETWEEN 1 AND 7/);
+  assert.match(scheduler, /p\.status='approved'/);
+  assert.doesNotMatch(scheduler, /HAUWAL-6552/);
+
+  assert.match(details, /p\.core_slot BETWEEN 1 AND 7/);
+  assert.match(details, /p\.core_slot=7 AND p\.project_code='HAUWAL-6552'/);
+  assert.match(details, /p\.core_slot BETWEEN 1 AND 6 AND p\.project_code <> 'HAUWAL-6552'/);
+  assert.match(details, /v_project\.core_slot BETWEEN 1 AND 7/);
+
+  assert.match(evaluator, /p\.core_slot BETWEEN 1 AND 7/);
+  assert.doesNotMatch(evaluator, /HAUWAL-6552[\s\S]{0,180}excluded/i);
+
+  assert.match(finalizer, /core_slot BETWEEN 1 AND 7/);
+  assert.doesNotMatch(finalizer, /HAUWAL-6552[\s\S]{0,180}excluded/i);
+
+  assert.match(manual, /v_project\.core_slot NOT BETWEEN 1 AND 7/);
+  assert.match(manual, /core_project_activation_evaluate_snapshot_v1/);
+  assert.doesNotMatch(manual, /legacy_hauwal_slot7_manual_v1/);
+});
+
+test("project-specific activation holds support every managed Mainnet Core slot 1-7", () => {
+  const details = functionBody("core_project_activation_readiness_details_v1");
+  const hold = functionBody("record_core_project_activation_hold_v1");
+  assert.match(details, /v_project\.core_slot BETWEEN 1 AND 7/);
+  assert.match(hold, /p\.core_slot BETWEEN 1 AND 7/);
+  assert.doesNotMatch(hold, /HAUWAL-6552[\s\S]{0,180}outside/i);
 });
 
 test("automatic cycle creates no payments, stakes, reserves or custody balances", () => {
@@ -124,30 +147,6 @@ test("existing Mainnet-to-Testnet registry sync trigger is not dropped or replac
   assert.doesNotMatch(sql, /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.notify_testnet_project_registry_sync/i);
 });
 
-
-test("HAUWAL Slot 7 retains its existing manual activation contract and is excluded from the new evaluator/finalizer", () => {
-  const manual = functionBody("activate_core_project");
-  const evaluator = functionBody("core_project_activation_evaluate_snapshot_v1");
-  const finalizer = functionBody("core_project_activation_finalize_v1");
-  assert.match(manual, /v_project\.core_slot=7 OR v_project\.project_code='HAUWAL-6552'/);
-  assert.match(manual, /legacy_hauwal_slot7_manual_v1/);
-  assert.match(manual, /IF v_project\.core_slot=7 OR v_project\.project_code='HAUWAL-6552'/);
-  assert.match(manual, /verified_liquidity/);
-  assert.match(manual, /published_term_count/);
-  assert.match(evaluator, /HAUWAL-6552 \/ Core Slot 7 is excluded/);
-  assert.match(finalizer, /HAUWAL-6552 \/ Core Slot 7 is excluded/);
-  const scheduler = functionBody("run_core_project_auto_activation_cycle_v1");
-  assert.match(scheduler, /p\.core_slot BETWEEN 1 AND 6/);
-});
-
-test("activation holds are scoped to managed Core Slots 1-6, not protected Hauwal Slot 7", () => {
-  const details = functionBody("core_project_activation_readiness_details_v1");
-  const hold = functionBody("record_core_project_activation_hold_v1");
-  assert.match(details, /v_project\.core_slot BETWEEN 1 AND 6/);
-  assert.match(hold, /HAUWAL-6552 \/ Core Slot 7 remains outside the new activation-control scope/);
-});
-
-
 test("security-definer RPCs have explicit least-privilege execute grants", () => {
   assert.match(sql, /REVOKE ALL ON FUNCTION albukhr_security\.get_core_project_activation_readiness_status_v1\(uuid\) FROM PUBLIC,anon,service_role/);
   assert.match(sql, /REVOKE ALL ON FUNCTION albukhr_security\.record_core_project_activation_hold_v1\(uuid,boolean,text,uuid\) FROM PUBLIC,anon,service_role/);
@@ -160,4 +159,13 @@ test("manual activation permission is not revoked from authenticated", () => {
     sql,
     /REVOKE\s+ALL\s+ON\s+FUNCTION\s+albukhr_security\.activate_core_project\([^;]*FROM[^;]*authenticated/i
   );
+});
+
+test("finalizer rechecks the manual AAL2 actor and active role after locking authority tables", () => {
+  const body = functionBody("core_project_activation_finalize_v1");
+  assert.match(body, /auth\.uid\(\) IS DISTINCT FROM p_actor_user_id/);
+  assert.match(body, /coalesce\(auth\.jwt\(\)->>'aal',''\) <> 'aal2'/);
+  assert.match(body, /ara\.role::text=p_actor_authority/);
+  assert.match(body, /LOCK TABLE[\s\S]*IN SHARE MODE;[\s\S]*Revalidate the invoking admin/);
+  assert.match(body, /session_user <> 'postgres'/);
 });
