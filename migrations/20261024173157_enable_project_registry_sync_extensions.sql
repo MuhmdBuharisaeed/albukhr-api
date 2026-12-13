@@ -1,3 +1,2 @@
-CREATE SCHEMA IF NOT EXISTS extensions;
-DROP EXTENSION pg_net;
-CREATE EXTENSION pg_net WITH SCHEMA extensions;
+create extension if not exists pg_net;
+create extension if not exists pg_cron with schema pg_catalog;
